@@ -60,6 +60,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--url", default=None, help="full report URL (overrides --api-base)")
     c.add_argument("--tsv-file", type=Path, default=None, help="read a saved report instead of fetching")
     c.add_argument("--timeout", type=float, default=120.0)
+    c.add_argument("--files-root", default=None,
+                   help="GFF files root the report's bgzip_path is relative to (as given to harvest); "
+                        "stored, and gff_path then follows the report")
 
     s = sub.add_parser("sidecars", help="write missing/stale sidecars and register shards")
     _common(s)
@@ -122,12 +125,14 @@ def _cmd_catalogue(args) -> int:
     try:
         if args.tsv_file:
             with open(args.tsv_file, encoding="utf-8") as fh:
-                stats = load_catalogue(conn, (line.rstrip("\r\n") for line in fh))
+                stats = load_catalogue(conn, (line.rstrip("\r\n") for line in fh),
+                                       files_root=args.files_root)
             source = str(args.tsv_file)
         else:
             source = args.url or report_url(args.api_base)
             _log(f"fetching {source}")
-            stats = load_catalogue(conn, fetch_report_lines(source, timeout=args.timeout))
+            stats = load_catalogue(conn, fetch_report_lines(source, timeout=args.timeout),
+                                   files_root=args.files_root)
     except CatalogueError as exc:
         print(f"CATALOGUE FAILED: {exc}", file=sys.stderr)
         return 1
@@ -137,6 +142,7 @@ def _cmd_catalogue(args) -> int:
     print(f"  manifest annotations={n_manifest:,} matched={stats.matched_annotations:,} "
           f"shard_only={n_manifest - stats.matched_annotations:,} catalogue_only={stats.catalogue_only:,}")
     print(f"  database_mismatch={stats.database_mismatch} lineage_rows={stats.lineage_rows:,}")
+    print(f"  vs previous report: added={stats.added:,} removed={stats.removed:,} changed={stats.changed:,}")
     if n_manifest == 0:
         print("  (manifest is empty: run `sidecars` too, then `catalogue` again or let `sidecars` re-apply)")
     if stats.shard_only:

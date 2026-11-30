@@ -6,13 +6,22 @@ a TSV streamed line by line (default columns: annotation_id, assembly_accession,
 assembly_name, organism_name, taxid, database, provider, source_url, bgzip_path,
 csi_path; extended: release_date, taxon_lineage as ``;``-joined taxids).
 
-Memory is flat: rows are read one at a time and inserted in small batches. The loader
-only stores and reports; it never removes anything (reconciliation is D6, postponed).
+Annotrieve's report is the authority for an annotation's metadata: ``apply_catalogue``
+overwrites taxid, organism, assembly accession and name, release date and lineage with the
+report's values, and the GFF path with ``<files_root>/<bgzip_path>`` when a files root is
+known (``load_catalogue(files_root=...)``, remembered in the manifest ``meta`` table). The
+shard's own values are used only when the report leaves a field empty.
+
+Each load also compares the new report with the previous one (``added``, ``removed``,
+``changed`` in the stats). Memory is flat: rows are read one at a time and inserted in small
+batches; the comparison runs in SQL. The loader never deletes shards (``gene_corpus.sync``
+does, after an annotation has been missing for several weekly syncs).
 """
 from __future__ import annotations
 
 import csv
 import sqlite3
+import time
 import urllib.request
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -40,6 +49,21 @@ class CatalogueStats:
     catalogue_only: int = 0               # in catalogue, no shard in the manifest
     database_mismatch: int = 0            # shard source_database != catalogue database
     lineage_rows: int = 0
+    # compared with the previously loaded report (all rows count as added on the first load)
+    added: int = 0
+    removed: int = 0
+    changed: int = 0                      # same annotation_id, other metadata
+    added_ids: list[str] = field(default_factory=list)     # first few, for the logs
+    removed_ids: list[str] = field(default_factory=list)
+
+
+META_FILES_ROOT = "files_root"
+META_LOADED_AT = "catalogue_loaded_at"
+META_ROWS = "catalogue_rows"
+# Columns compared between two reports to count ``changed`` annotations.
+_COMPARED = ("assembly_accession", "assembly_name", "organism_name", "taxid", "database",
+             "provider", "bgzip_path", "release_date", "taxon_lineage")
+_SAMPLE = 20
 
 
 def report_url(api_base: str = DEFAULT_API_BASE) -> str:
@@ -74,11 +98,23 @@ def _int_or_none(v: str) -> int | None:
     return int(v) if v.isdigit() else None
 
 
-def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str]) -> CatalogueStats:
+def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+
+def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str], *,
+                   files_root: str | None = None) -> CatalogueStats:
     """
     Replace the ``catalogue`` table with the report rows, then apply it to the manifest:
-    fill ``assembly_name`` / ``release_date`` (and ``taxid`` / ``organism_name`` when the shard
-    had none), set ``in_catalogue`` and rebuild ``lineage`` for registered annotations.
+    the report's metadata overwrites the shard's, ``in_catalogue`` is set and ``lineage``
+    rebuilt for registered annotations. ``files_root`` (the GFF files root the report's
+    ``bgzip_path`` is relative to) is stored and used for ``gff_path`` from then on.
     """
     reader = csv.reader(iter(lines), delimiter="\t", quoting=csv.QUOTE_NONE)
     try:
@@ -95,6 +131,8 @@ def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str]) -> CatalogueS
         return row[i] if i < len(row) else ""
 
     try:
+        if files_root:
+            _set_meta(conn, META_FILES_ROOT, str(files_root).rstrip("/"))
         return _load(conn, reader, index, col)
     except CatalogueError:
         conn.rollback()           # keep the previous catalogue on a bad report
@@ -103,6 +141,8 @@ def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str]) -> CatalogueS
 
 def _load(conn, reader, index, col) -> CatalogueStats:
     stats = CatalogueStats()
+    conn.execute("DROP TABLE IF EXISTS temp.catalogue_prev")
+    conn.execute("CREATE TEMP TABLE catalogue_prev AS SELECT * FROM catalogue")
     conn.execute("DELETE FROM catalogue")
     batch: list[tuple] = []
     seen: set[str] = set()
@@ -135,34 +175,71 @@ def _load(conn, reader, index, col) -> CatalogueStats:
     if stats.rows == 0:
         raise CatalogueError("report has a header but no rows")
 
+    _diff(conn, stats)
+    conn.execute("DROP TABLE temp.catalogue_prev")
+    _set_meta(conn, META_LOADED_AT, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    _set_meta(conn, META_ROWS, str(stats.rows - stats.duplicate_ids - stats.skipped_blank_id))
     apply_catalogue(conn, stats)
     conn.commit()
     return stats
 
 
-def apply_catalogue(conn: sqlite3.Connection, stats: CatalogueStats | None = None) -> CatalogueStats:
+def _diff(conn: sqlite3.Connection, stats: CatalogueStats) -> None:
+    """Compare the new ``catalogue`` with ``temp.catalogue_prev`` (counts, a few ids)."""
+    new_only = ("FROM catalogue c WHERE NOT EXISTS "
+                "(SELECT 1 FROM temp.catalogue_prev p WHERE p.annotation_id = c.annotation_id)")
+    old_only = ("FROM temp.catalogue_prev p WHERE NOT EXISTS "
+                "(SELECT 1 FROM catalogue c WHERE c.annotation_id = p.annotation_id)")
+    stats.added = conn.execute(f"SELECT COUNT(*) {new_only}").fetchone()[0]
+    stats.removed = conn.execute(f"SELECT COUNT(*) {old_only}").fetchone()[0]
+    stats.added_ids = [r[0] for r in conn.execute(
+        f"SELECT c.annotation_id {new_only} ORDER BY c.annotation_id LIMIT {_SAMPLE}")]
+    stats.removed_ids = [r[0] for r in conn.execute(
+        f"SELECT p.annotation_id {old_only} ORDER BY p.annotation_id LIMIT {_SAMPLE}")]
+    differs = " OR ".join(f"c.{k} IS NOT p.{k}" for k in _COMPARED)
+    stats.changed = conn.execute(
+        f"SELECT COUNT(*) FROM catalogue c JOIN temp.catalogue_prev p USING (annotation_id) "
+        f"WHERE {differs}").fetchone()[0]
+
+
+def apply_catalogue(conn: sqlite3.Connection, stats: CatalogueStats | None = None, *,
+                    files_root: str | None = None) -> CatalogueStats:
     """
     (Re)apply the stored ``catalogue`` table to the manifest. Idempotent; run it again
-    after registering new shards so they pick up their metadata and lineage.
+    after registering new shards so they pick up their metadata and lineage (registering
+    writes the shard's own values back).
+
+    The report wins: taxid, organism, assembly accession and name, release date and, when a
+    files root is known (argument, else the manifest ``meta``), ``gff_path`` =
+    ``<files_root>/<bgzip_path>``. An empty report field keeps the shard's value.
     Lineage rows are written for every registered annotation present in the catalogue,
     whatever its status; the presence build filters on status.
     """
     stats = stats or CatalogueStats()
+    root = (files_root or get_meta(conn, META_FILES_ROOT) or "").rstrip("/")
     conn.execute("UPDATE annotation SET in_catalogue = 0")
     conn.execute(
         "UPDATE annotation SET in_catalogue = 1 WHERE annotation_id IN "
         "(SELECT annotation_id FROM catalogue)"
     )
+    def cat(column: str) -> str:
+        return (f"(SELECT NULLIF(c.{column}, '') FROM catalogue c "
+                f"WHERE c.annotation_id = annotation.annotation_id)")
+
+    gff = (f"(SELECT ? || '/' || ltrim(c.bgzip_path, '/') FROM catalogue c "
+           f"WHERE c.annotation_id = annotation.annotation_id AND c.bgzip_path != '')")
     conn.execute(
-        """
+        f"""
         UPDATE annotation SET
-            assembly_name = (SELECT c.assembly_name FROM catalogue c WHERE c.annotation_id = annotation.annotation_id),
-            release_date  = (SELECT c.release_date  FROM catalogue c WHERE c.annotation_id = annotation.annotation_id),
-            taxid = COALESCE(taxid, (SELECT c.taxid FROM catalogue c WHERE c.annotation_id = annotation.annotation_id)),
-            organism_name = COALESCE(NULLIF(organism_name, ''),
-                            (SELECT c.organism_name FROM catalogue c WHERE c.annotation_id = annotation.annotation_id))
+            assembly_name      = COALESCE({cat('assembly_name')}, assembly_name),
+            release_date       = COALESCE({cat('release_date')}, release_date),
+            taxid              = COALESCE({cat('taxid')}, taxid),
+            organism_name      = COALESCE({cat('organism_name')}, organism_name),
+            assembly_accession = COALESCE({cat('assembly_accession')}, assembly_accession),
+            gff_path           = CASE WHEN ? = '' THEN gff_path ELSE COALESCE({gff}, gff_path) END
         WHERE in_catalogue = 1
-        """
+        """,
+        (root, root),
     )
     stats.matched_annotations = conn.execute(
         "SELECT COUNT(*) FROM annotation WHERE in_catalogue = 1").fetchone()[0]

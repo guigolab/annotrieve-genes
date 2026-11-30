@@ -12,6 +12,11 @@ Work is split so it can run in parallel without SQLite write contention:
   sidecar when needed. Touches no manifest. Returns a plain dict.
 * ``record_result`` (the single manifest-owning process): register the annotation
   and store the outcome.
+
+Weekly sync (``gene_corpus.sync``) counts, per annotation, how many syncs in a row did not
+find it in Annotrieve's catalogue (``missing_syncs``, since ``missing_since``); after
+4 of them (``sync --remove-after``) its shard is deleted and the row is marked ``removed`` (the
+ordinal stays reserved; the same annotation_id coming back is harvested again under it).
 """
 from __future__ import annotations
 
@@ -28,7 +33,7 @@ from gene_corpus.sql.sidecar import (
     write_sidecar,
 )
 
-MANIFEST_VERSION = "2"
+MANIFEST_VERSION = "3"
 
 STATUS_INDEXED = "indexed"
 STATUS_PENDING = "pending"
@@ -65,7 +70,9 @@ CREATE TABLE IF NOT EXISTS annotation (
     n_name_rows INTEGER,
     in_catalogue INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
-    error TEXT
+    error TEXT,
+    missing_syncs INTEGER NOT NULL DEFAULT 0,
+    missing_since TEXT
 );
 CREATE INDEX IF NOT EXISTS annotation_status ON annotation(status);
 
@@ -92,10 +99,25 @@ CREATE TABLE IF NOT EXISTS lineage (
 """
 
 
+# Columns added after the first release: (name, declaration) for ``ALTER TABLE ADD COLUMN``.
+_ADDED_COLUMNS = (
+    ("missing_syncs", "INTEGER NOT NULL DEFAULT 0"),
+    ("missing_since", "TEXT"),
+)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    have = {row[1] for row in conn.execute("PRAGMA table_info(annotation)")}
+    for name, decl in _ADDED_COLUMNS:
+        if name not in have:
+            conn.execute(f"ALTER TABLE annotation ADD COLUMN {name} {decl}")
+
+
 def open_manifest(path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path))
     conn.execute("PRAGMA journal_mode=DELETE")
     conn.executescript(_SCHEMA)
+    _migrate(conn)
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('manifest_version', ?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
