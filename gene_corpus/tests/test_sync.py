@@ -281,3 +281,91 @@ def test_every_step_gets_the_nfs_scratch_dir(env):
     assert seen and set(seen) == {(scratch, scratch)}
     conn = sqlite3.connect(":memory:")
     assert conn.execute("PRAGMA temp_store_directory").fetchone()[0] == scratch
+
+
+# ---- --weekly scheduler -------------------------------------------------------------
+from datetime import datetime as _dt
+from zoneinfo import ZoneInfo as _Zone
+
+MADRID = _Zone("Europe/Madrid")
+
+
+def test_slots_are_monday_01_madrid_across_dst():
+    at = lambda *a: _dt(*a, tzinfo=MADRID)                       # noqa: E731
+    assert sync_mod.latest_slot(at(2026, 11, 30, 0, 59), 0, 1, 0) == at(2026, 11, 23, 1, 0)
+    assert sync_mod.latest_slot(at(2026, 11, 30, 1, 0), 0, 1, 0) == at(2026, 11, 30, 1, 0)
+    assert sync_mod.next_slot(at(2026, 11, 30, 17, 0), 0, 1, 0) == at(2026, 12, 7, 1, 0)
+    # the week of the spring change (Sun 29 Mar 2026, 02:00 -> 03:00): still 01:00 local
+    nxt = sync_mod.next_slot(at(2026, 3, 24, 12, 0), 0, 1, 0)
+    assert (nxt.hour, nxt.utcoffset().total_seconds()) == (1, 7200)
+
+
+def test_child_argv_drops_only_the_scheduler_options():
+    argv = ["--weekly", "--work-dir", "/w", "--at", "02:30", "--timezone=UTC", "--weekday", "sun",
+            "--files-root", "/f"]
+    assert sync_mod.child_argv(argv) == ["--work-dir", "/w", "--files-root", "/f"]
+
+
+class _Proc:
+    def __init__(self, code=0):
+        self.code = code
+
+    def wait(self):
+        return self.code
+
+    def poll(self):
+        return self.code
+
+
+def _loop(tmp_path, now, status_started=None, max_runs=1):
+    serve = tmp_path / "serve"
+    serve.mkdir(parents=True, exist_ok=True)
+    if status_started:
+        (serve / "sync_status.json").write_text(json.dumps({"started_at": status_started}))
+    clock = {"t": now.timestamp()}
+    launched = []
+    argv = ["--weekly", "--work-dir", str(tmp_path), "--files-root", "/f"]
+    args = sync_mod.build_parser().parse_args(argv)
+
+    def launch(a):
+        launched.append((a, _dt.fromtimestamp(clock["t"], MADRID)))
+        return _Proc()
+
+    def sleep(s):
+        clock["t"] += s
+
+    sync_mod.weekly_loop(args, argv, clock=lambda: clock["t"], sleep=sleep, launch=launch, max_runs=max_runs)
+    return launched
+
+
+def test_weekly_waits_for_monday_01(tmp_path):
+    launched = _loop(tmp_path, _dt(2026, 11, 30, 17, 0, tzinfo=MADRID), "2026-11-30T00:00:05Z")
+    (argv, when), = launched
+    assert argv == ["--work-dir", str(tmp_path), "--files-root", "/f"]
+    assert when == _dt(2026, 12, 7, 1, 0, tzinfo=MADRID)
+
+
+def test_weekly_catches_up_a_missed_slot_at_once(tmp_path):
+    # last sync 16 Nov; it is now Wed 25 Nov: the 23 Nov slot was missed
+    launched = _loop(tmp_path, _dt(2026, 11, 25, 9, 0, tzinfo=MADRID), "2026-11-16T00:00:03Z")
+    assert launched[0][1] == _dt(2026, 11, 25, 9, 0, tzinfo=MADRID)
+
+
+def test_weekly_first_start_without_history_waits(tmp_path):
+    launched = _loop(tmp_path, _dt(2026, 11, 25, 9, 0, tzinfo=MADRID))
+    assert launched[0][1] == _dt(2026, 11, 30, 1, 0, tzinfo=MADRID)
+
+
+def test_weekly_stops_on_sigterm_while_waiting(tmp_path):
+    import signal as _signal
+    serve = tmp_path / "serve"
+    serve.mkdir(parents=True)
+    argv = ["--weekly", "--work-dir", str(tmp_path), "--files-root", "/f"]
+    args = sync_mod.build_parser().parse_args(argv)
+    clock = {"t": _dt(2026, 11, 30, 17, 0, tzinfo=MADRID).timestamp()}
+
+    def sleep(s):
+        _signal.getsignal(_signal.SIGTERM)(_signal.SIGTERM, None)
+
+    assert sync_mod.weekly_loop(args, argv, clock=lambda: clock["t"], sleep=sleep,
+                                launch=lambda a: pytest.fail("must not start")) == 0

@@ -13,7 +13,7 @@ the library starts, so setting them inside a running process changes nothing for
 * sets SQLite's process-wide ``temp_store_directory`` (this process's SQLite, already
   started). That pragma is deprecated and may be compiled out; then a warning is printed
   and only the first two hold, so the scheduled sync also exports the variables before
-  Python starts (``deploy/systemd/sync.env.example``).
+  Python starts (the compose service sets TMPDIR and SQLITE_TMPDIR).
 """
 from __future__ import annotations
 

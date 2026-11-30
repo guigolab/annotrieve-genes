@@ -85,6 +85,51 @@ services:
     networks:
       - monstre
 
+  # Weekly mirror of Annotrieve's catalogue into the index (gene_corpus/sync.py --weekly): one
+  # sync every Monday 01:00 Europe/Madrid, published to /data/gene_corpus/serve/current, which the
+  # API picks up by itself. Same image as the API. Run one now:
+  #   docker compose exec annotrieve-xrefs-sync python -m gene_corpus.sync --work-dir /data/gene_corpus --files-root /data/annotations
+  annotrieve-xrefs-sync:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    container_name: annotrieve-xrefs-sync
+    restart: always
+    # The owner of /data/annotrieve/gene_corpus on the host (set GENE_CORPUS_UID / GENE_CORPUS_GID in .env).
+    user: "${GENE_CORPUS_UID:-1000}:${GENE_CORPUS_GID:-1000}"
+    working_dir: /home/appuser
+    command: ["python", "-m", "gene_corpus.sync", "--weekly",
+              "--work-dir", "/data/gene_corpus", "--files-root", "/data/annotations"]
+    # Memory budget of every build step (CLAUDE.md); steps run one at a time.
+    mem_limit: 2g
+    memswap_limit: 2g
+    # A stopped sync removes its half-built version (GBs on NFS) before exiting.
+    stop_grace_period: 5m
+    # The image's check probes the API port; this container serves nothing.
+    healthcheck:
+      disable: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      # Read-write here (the API mounts it read-only): shards, manifest, versions, scratch.
+      - /data/annotrieve/gene_corpus:/data/gene_corpus
+      # Same name as in the API, so the GFF paths the sync stores open there directly.
+      - ${ANNOTATIONS_DATA_PATH:-/data/annotrieve/files}:/data/annotations:ro
+    environment:
+      - PYTHONPATH=/home/appuser
+      - TZ=Europe/Madrid
+      # Scratch files (SQLite temp, Python tempfile) on the network drive, not local disk.
+      - TMPDIR=/data/gene_corpus/serve/tmp
+      - SQLITE_TMPDIR=/data/gene_corpus/serve/tmp
+    networks:
+      - monstre
+
 volumes:
   xrefs_tmp:
 

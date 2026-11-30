@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import sqlite3
 import tempfile
 
@@ -10,11 +11,15 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _restore_scratch_settings():
-    """Commands point TMPDIR, SQLITE_TMPDIR and SQLite's temp directory at their work dir
-    (``gene_corpus.scratch``); put them back so one test's directory never leaks into the next."""
+    """Commands change process-wide state: TMPDIR, SQLITE_TMPDIR and SQLite's temp directory
+    (``gene_corpus.scratch``) and, for the sync, the SIGTERM / SIGINT handlers. Put them back so
+    one test never leaks into the next."""
     saved = {k: os.environ.get(k) for k in ("TMPDIR", "SQLITE_TMPDIR")}
     saved_tempdir = tempfile.tempdir
+    saved_signals = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
     yield
+    for s, handler in saved_signals.items():
+        signal.signal(s, handler)
     for k, v in saved.items():
         if v is None:
             os.environ.pop(k, None)

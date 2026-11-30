@@ -325,11 +325,17 @@ To publish only when all three files are ready, stage instead: `build --no-publi
 
 ### Weekly sync with Annotrieve
 
-`gene_corpus.sync` keeps the index a mirror of what Annotrieve serves. A systemd timer runs it every Monday at 01:00 Europe/Madrid, after Annotrieve's weekly import (Saturday 00:00) and its record and file updates (Sunday 03:00 and 04:00):
+`gene_corpus.sync` keeps the index a mirror of what Annotrieve serves. The `annotrieve-xrefs-sync` service in `docker-compose.yml` runs it every Monday at 01:00 Europe/Madrid, after Annotrieve's weekly import (Saturday 00:00) and its record and file updates (Sunday 03:00 and 04:00). It uses the API's image and the same paths as the API container:
 
-```bash
-PYTHONPATH=. python3 -m gene_corpus.sync --work-dir /data/annotrieve/gene_corpus --files-root /data/annotrieve/files
-```
+| In the container | On the host | Access |
+|---|---|---|
+| `/data/gene_corpus` (`--work-dir`) | `/data/annotrieve/gene_corpus` | read-write (the API mounts it read-only) |
+| `/data/gene_corpus/serve/tmp` (scratch) | `/data/annotrieve/gene_corpus/serve/tmp` | read-write |
+| `/data/annotations` (`--files-root`) | `${ANNOTATIONS_DATA_PATH:-/data/annotrieve/files}` | read-only |
+
+The stored GFF paths are therefore `/data/annotations/<taxid>/<assembly>/<file>`, which the API opens directly. The first sync rewrites the older `/data/annotrieve/files/...` paths.
+
+The service runs `python -m gene_corpus.sync --weekly`. That is a loop that starts one sync per week as a child process (`--weekday`, `--at` and `--timezone` change the slot). If the container was down at the scheduled time, it runs the missed sync as soon as it starts again. If no sync has ever run, it waits for the next Monday.
 
 One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`; a second run exits 75):
 
@@ -346,33 +352,22 @@ One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`;
 
 An annotation that leaves the catalogue is out of the index at the next publish. Only its files wait the 4 weeks.
 
-Any failure (an error, a stop or timeout from systemd, Ctrl-C) leaves `current` as it was, deletes the staged directory and any half-written build files, and exits 1. Each run writes `serve/sync/<UTC time>.json` (the last 26 are kept) and `serve/sync_status.json`, which `/health` shows as `sync`.
+Any failure (an error, `docker stop`, Ctrl-C) leaves `current` as it was, deletes the staged directory and any half-written build files, and exits 1. Each run writes `serve/sync/<UTC time>.json` (the last 26 are kept) and `serve/sync_status.json`, which `/health` shows as `sync`.
 
-The heavy steps run as child processes, one at a time, each within the memory budget. The largest peaks seen in production are `loci` at about 660 MB, harvest at about 550 MB and `loci-ref` at about 160 MB. The systemd unit caps the whole run at 2 GB.
+The heavy steps run as child processes, one at a time, each within the memory budget. The largest peaks seen in production are `loci` at about 660 MB, harvest at about 550 MB and `loci-ref` at about 160 MB. The container is capped at 2 GB (`mem_limit`).
 
-Temporary files never go to the host's small local disk. Every `serve_build` and `harvest` command, and the sync with all its steps, sends SQLite's temporary files (sort spills, temp tables) and Python's to `<work-dir>/serve/tmp` on the NFS work area (`gene_corpus/scratch.py`). SQLite reads `SQLITE_TMPDIR` only when it starts, so the commands also set its `temp_store_directory`. Only the empty lock file is local, because flock is unreliable on NFS.
+Temporary files never go to the host's small local disk. Every `serve_build` and `harvest` command, and the sync with all its steps, sends SQLite's temporary files (sort spills, temp tables) and Python's to `<work-dir>/serve/tmp` on the NFS work area (`gene_corpus/scratch.py`). SQLite reads `SQLITE_TMPDIR` only when it starts, so the commands also set its `temp_store_directory`. Only the empty lock file is local (`/tmp` in the container), because flock is unreliable on NFS.
 
 While a new version is being built, three version directories exist at once: the rollback one, the live one and the new one, about 7 GB each in production. After the publish, two remain. The first sync after an upgrade always publishes a new version, because `data_version` is computed differently.
 
-Install on the host (unit files in `deploy/systemd/`):
-
-```bash
-sudo mkdir -p /etc/annotrieve-xrefs
-sudo cp deploy/systemd/sync.env.example /etc/annotrieve-xrefs/sync.env    # check the two paths
-sudo cp deploy/systemd/annotrieve-xrefs-sync.service deploy/systemd/annotrieve-xrefs-sync.timer /etc/systemd/system/
-sudo systemctl edit annotrieve-xrefs-sync    # set User= and WorkingDirectory= (this checkout)
-sudo systemctl daemon-reload
-sudo systemctl enable --now annotrieve-xrefs-sync.timer
-```
-
-The unit's settings:
-- `User=` must be the account that owns `/data/annotrieve/gene_corpus`.
-- `WorkingDirectory=` must be this repository checkout, since `python3 -m gene_corpus.sync` runs from it.
+Setup on the server:
+- The container must be able to write `/data/annotrieve/gene_corpus`. Set `GENE_CORPUS_UID` and `GENE_CORPUS_GID` in `.env` to the folder's owner (`stat -c '%u %g' /data/annotrieve/gene_corpus`). The default is 1000:1000.
+- Start it with `docker compose up -d --build annotrieve-xrefs-sync`.
 
 Useful commands:
-- `systemctl list-timers annotrieve-xrefs-sync.timer` shows the next run.
-- `sudo systemctl start annotrieve-xrefs-sync` runs a sync now.
-- `journalctl -u annotrieve-xrefs-sync` shows the logs.
+- `docker logs annotrieve-xrefs-sync` shows the next scheduled run and each sync's log.
+- `docker compose exec annotrieve-xrefs-sync python -m gene_corpus.sync --work-dir /data/gene_corpus --files-root /data/annotations` runs a sync now. The lock keeps it from overlapping the weekly one.
+- `/health` shows the last sync's outcome as `sync`.
 
 ---
 

@@ -1,12 +1,17 @@
 """
 Weekly sync: mirror Annotrieve's catalogue into the served index and publish it once.
 
-    PYTHONPATH=. python3 -m gene_corpus.sync --work-dir /data/annotrieve/gene_corpus \\
-        --files-root /data/annotrieve/files
+    python -m gene_corpus.sync --work-dir /data/gene_corpus --files-root /data/annotations
+    python -m gene_corpus.sync --weekly --work-dir ... --files-root ...   # the scheduler
 
-Run by the ``annotrieve-xrefs-sync.timer`` systemd timer (``deploy/systemd/``) every Monday
-01:00 Europe/Madrid, after Annotrieve's weekend jobs (import Saturday 00:00, record and file
-updates Sunday 03:00). Steps, each logged to stderr:
+The ``annotrieve-xrefs-sync`` compose service runs it with ``--weekly``: a long-running loop
+that starts one sync (a child process) every Monday 01:00 Europe/Madrid, after Annotrieve's
+weekend jobs (import Saturday 00:00, record and file updates Sunday 03:00 and 04:00). If the
+last recorded sync started before the latest scheduled time (the container was down then),
+it runs at once; with no sync recorded yet it waits for the next slot. Paths are the
+container's: the corpus ``/data/gene_corpus`` (host ``/data/annotrieve/gene_corpus``) and the
+GFF files ``/data/annotations``, the names the API container uses, so the stored GFF paths
+open directly in the API. Steps of one sync, each logged to stderr:
 
 1. catalogue  Fetch Annotrieve's report (kept as ``serve/sync/report.tsv``) and load it: the
               report wins for taxid, organism, assembly, release date, lineage and GFF path.
@@ -35,7 +40,7 @@ Temporary files of this process and of every step go to ``<work-dir>/serve/tmp``
 work area, never to the host's local ``/tmp`` or ``/var/tmp`` (``gene_corpus.scratch``); only
 the empty lock file is local (flock is unreliable on NFS).
 
-Any failure (an error, SIGTERM from systemd, Ctrl-C) leaves ``current`` untouched, deletes the
+Any failure (an error, SIGTERM from ``docker stop``, Ctrl-C) leaves ``current`` untouched, deletes the
 staged directory and half-written build files and exits 1. Each
 run writes ``serve/sync/<UTC time>.json`` and ``serve/sync_status.json`` (the latest
 outcome, shown by the API's ``/health``). One run at a time: an exclusive lock on
@@ -57,7 +62,9 @@ import sys
 import time
 import traceback
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from gene_corpus.scratch import default_scratch, use_scratch_dir
 from gene_corpus.sql.catalogue import (
@@ -90,7 +97,7 @@ class SyncError(Exception):
 
 
 class Interrupted(Exception):
-    """SIGTERM (systemd stop or timeout) or Ctrl-C: handled like a failed step."""
+    """SIGTERM (docker stop) or Ctrl-C: handled like a failed step."""
 
 
 def _on_signal(signum, _frame):
@@ -392,6 +399,101 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
     return report
 
 
+# --------------------------------------------------------------------------
+# --weekly: the scheduler loop
+# --------------------------------------------------------------------------
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_LOOP_FLAGS = {"--weekly": 0, "--weekday": 1, "--at": 1, "--timezone": 1}
+
+
+def latest_slot(now: datetime, weekday: int, hour: int, minute: int) -> datetime:
+    """The most recent scheduled time at or before ``now`` (``now`` is zone-aware)."""
+    day = now.date() - timedelta(days=(now.weekday() - weekday) % 7)
+    slot = datetime(day.year, day.month, day.day, hour, minute, tzinfo=now.tzinfo)
+    return slot if slot <= now else slot - timedelta(days=7)
+
+
+def next_slot(now: datetime, weekday: int, hour: int, minute: int) -> datetime:
+    """The first scheduled time after ``now``. Wall-clock arithmetic: DST changes keep 01:00."""
+    slot = latest_slot(now, weekday, hour, minute)
+    return datetime(slot.year, slot.month, slot.day, hour, minute, tzinfo=now.tzinfo) + timedelta(days=7)
+
+
+def _last_started(out_dir: Path) -> datetime | None:
+    try:
+        raw = json.loads((out_dir / STATUS_FILE).read_text())["started_at"]
+        return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def child_argv(argv: list[str]) -> list[str]:
+    """``argv`` without the scheduler's own options (``--at 01:00`` and ``--at=01:00`` forms)."""
+    out, skip = [], 0
+    for a in argv:
+        if skip:
+            skip -= 1
+            continue
+        name = a.split("=", 1)[0]
+        if name in _LOOP_FLAGS:
+            skip = _LOOP_FLAGS[name] if "=" not in a else 0
+            continue
+        out.append(a)
+    return out
+
+
+def weekly_loop(args, argv: list[str], *, clock: Callable[[], float] = time.time,
+                sleep: Callable[[float], None] = time.sleep,
+                launch: Callable[[list[str]], subprocess.Popen] | None = None,
+                max_runs: int | None = None) -> int:
+    """Run one sync per scheduled slot, forever (or ``max_runs`` times, for tests)."""
+    tz = ZoneInfo(args.timezone)
+    weekday = WEEKDAYS.index(args.weekday)
+    hour, minute = (int(x) for x in args.at.split(":"))
+    out_dir = args.work_dir / "serve"
+    child = child_argv(argv)
+    state: dict = {"stop": False, "proc": None}
+
+    def on_term(signum, _frame):
+        state["stop"] = True
+        if state["proc"] is not None and state["proc"].poll() is None:
+            state["proc"].send_signal(signal.SIGTERM)     # the sync cleans up and exits 1
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    if launch is None:
+        def launch(a: list[str]) -> subprocess.Popen:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
+            return subprocess.Popen([sys.executable, "-m", "gene_corpus.sync", *a], cwd=REPO_ROOT, env=env)
+
+    now = datetime.fromtimestamp(clock(), tz)
+    last = _last_started(out_dir)
+    due = latest_slot(now, weekday, hour, minute)
+    run_now = last is not None and last < due
+    _log(f"weekly: {args.weekday} {args.at} {args.timezone}; last sync "
+         f"{last.isoformat() if last else 'none recorded'}" + ("; missed a slot, running now" if run_now else ""))
+    runs = 0
+    while not state["stop"]:
+        if not run_now:
+            target = next_slot(datetime.fromtimestamp(clock(), tz), weekday, hour, minute)
+            _log(f"weekly: next sync {target.isoformat()}")
+            while not state["stop"] and clock() < target.timestamp():
+                sleep(min(1.0, max(0.0, target.timestamp() - clock())))   # docker stop: quick exit
+            if state["stop"]:
+                break
+        run_now = False
+        state["proc"] = launch(child)
+        code = state["proc"].wait()
+        state["proc"] = None
+        _log(f"weekly: sync exited {code}")
+        runs += 1
+        if max_runs is not None and runs >= max_runs:
+            break
+    _log("weekly: stopped")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="gene_corpus.sync", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -411,14 +513,30 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--keep-reports", type=int, default=26, help="sync reports kept (default 26)")
     ap.add_argument("--lock-file", type=Path, default=Path("/tmp/annotrieve-xrefs-sync.lock"),
                     help="one run at a time (local disk; default /tmp/annotrieve-xrefs-sync.lock)")
+    ap.add_argument("--weekly", action="store_true",
+                    help="keep running and start one sync per week (the compose service)")
+    ap.add_argument("--weekday", choices=WEEKDAYS, default="mon", help="with --weekly (default mon)")
+    ap.add_argument("--at", default="01:00", help="with --weekly: HH:MM local time (default 01:00)")
+    ap.add_argument("--timezone", default="Europe/Madrid", help="with --weekly (default Europe/Madrid)")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
     if args.remove_after < 1:
         print("--remove-after must be at least 1", file=sys.stderr)
         return 2
+    if args.weekly:
+        try:
+            ZoneInfo(args.timezone)
+            hour, minute = (int(x) for x in args.at.split(":"))
+            if not (0 <= hour < 24 and 0 <= minute < 60):
+                raise ValueError
+        except Exception:
+            print(f"bad --at {args.at!r} or --timezone {args.timezone!r}", file=sys.stderr)
+            return 2
+        return weekly_loop(args, argv)
     args.lock_file.parent.mkdir(parents=True, exist_ok=True)
     with open(args.lock_file, "w") as lock:
         try:
