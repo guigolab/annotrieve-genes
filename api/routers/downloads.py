@@ -216,7 +216,8 @@ def get_download_quota(request: Request):
     q = quota_status(owner)
     active = sum(1 for _d, st in entries() if st and st.get("owner") == owner
                  and st.get("state") in ("queued", "running"))
-    return {**q, "active": active, "max_active": int(settings.SEQUENCES_IP_MAX_ACTIVE)}
+    return {**q, "active": active, "max_active": int(settings.SEQUENCES_IP_MAX_ACTIVE),
+            "free_max_genes": int(settings.DOWNLOADS_FREE_MAX_GENES)}
 
 
 @router.post("/downloads", responses=POST_RESPONSES, summary="Ask for a FASTA download",
@@ -261,6 +262,7 @@ def create_download(body: DownloadBody, request: Request,
         if counted.n_genes == 0:
             raise HTTPException(status_code=404, detail=error_detail(
                 "no_genes_matched", "no gene matches the request", terms=src.terms()))
+        size = counted.n_genes
         if req.can_give_several_per_gene:
             # One gene can give several sequences: count them (local GFF reads, no network) and
             # refuse before queueing.
@@ -272,6 +274,7 @@ def create_download(body: DownloadBody, request: Request,
                     "too_many_sequences", f"the request gives more than {limit} sequences; narrow it "
                     "or choose one transcript per gene", n_sequences_at_least=n_seq,
                     max_sequences=limit))
+            size = max(size, n_seq)
 
         owner = owner_key(client_ip(request))
         with admission_lock():
@@ -283,7 +286,7 @@ def create_download(body: DownloadBody, request: Request,
             if status and status["state"] in ("queued", "running"):
                 return _reply(request, rid, status, 202)
             try:
-                admit(owner)
+                admit(owner, size)
             except Refused as exc:
                 raise HTTPException(
                     status_code=exc.status, detail=error_detail(exc.code, str(exc), **exc.extra),

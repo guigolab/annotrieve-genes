@@ -212,10 +212,11 @@ def admission_lock() -> Iterator[None]:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def admit(owner: str) -> None:
+def admit(owner: str, size: int = 0) -> None:
     """Check the client's limits and the capacity before a new download; raises :class:`Refused`.
 
-    A download that is admitted uses one place of the client's daily quota. Call it under
+    A download that is admitted uses one place of the client's daily quota, unless it is small
+    (``size`` genes or sequences, at most ``DOWNLOADS_FREE_MAX_GENES``). Call it under
     :func:`admission_lock`, together with :func:`enqueue`, so the counts it reads stay true.
     """
     purge_expired()
@@ -229,8 +230,9 @@ def admit(owner: str) -> None:
             raise Refused(429, "too_many_active_downloads",
                           f"you already have {active} downloads waiting or running; wait for one "
                           "to finish", retry_after=30, active=active, limit=max_active)
+    free = 0 < size <= int(settings.DOWNLOADS_FREE_MAX_GENES)
     q = quota_status(owner)
-    if q["limit"] > 0 and q["used"] >= q["limit"]:
+    if not free and q["limit"] > 0 and q["used"] >= q["limit"]:
         wait = int(max(1, (q["resets_at"] or time.time() + DAY_S) - time.time()))
         raise Refused(429, "daily_quota_exceeded",
                       f"at most {q['limit']} new downloads per 24 hours per client; the next one is "
@@ -248,7 +250,8 @@ def admit(owner: str) -> None:
         raise Refused(503, "downloads_capacity",
                       f"{cap} downloads are stored; retry once some have been fetched or expired",
                       retry_after=300, max_results=cap)
-    _quota_take(owner)
+    if not free:
+        _quota_take(owner)
 
 
 def enqueue(result_id: str, body: dict, *, owner: str, total: int, data_version: str) -> dict:

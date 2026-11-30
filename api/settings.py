@@ -116,6 +116,10 @@ class Settings:
     # 0 disables a limit.
     SEQUENCES_IP_MAX_ACTIVE: int = _env_int("SEQUENCES_IP_MAX_ACTIVE", 2)
     DOWNLOADS_PER_DAY: int = _env_int("DOWNLOADS_PER_DAY", 10)
+    # A download of at most this many genes (and sequences) does not use the daily quota; it still
+    # counts toward the active limit, the nginx rate limit and the fair queue. 0 = every download
+    # uses the quota.
+    DOWNLOADS_FREE_MAX_GENES: int = _env_int("DOWNLOADS_FREE_MAX_GENES", 50)
     # The runner picks the queued download of the client that used the least runner time in the last
     # DOWNLOADS_FAIR_WINDOW_S seconds (ties: oldest first), so one client's big downloads cannot make
     # everyone else wait behind them. 0 = plain first come, first served.

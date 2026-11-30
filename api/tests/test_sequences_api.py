@@ -598,8 +598,9 @@ def limits():
     import settings as settings_mod
     st = settings_mod.settings
     names = ("SEQUENCES_MAX_RESULTS", "SEQUENCES_IP_MAX_ACTIVE", "DOWNLOADS_PER_DAY",
-             "DOWNLOADS_MAX_QUEUED", "TRUSTED_PROXY_HOPS")
+             "DOWNLOADS_MAX_QUEUED", "TRUSTED_PROXY_HOPS", "DOWNLOADS_FREE_MAX_GENES")
     saved = {n: getattr(st, n) for n in names}
+    st.DOWNLOADS_FREE_MAX_GENES = 0              # these tests count every download; see the free tests
     yield st
     for n, v in saved.items():
         setattr(st, n, v)
@@ -618,7 +619,7 @@ def test_downloads_per_day_are_capped_per_ip_but_equal_requests_are_free(seq_cli
     assert dl(client, _variant(0)).status_code == 200
     assert client.get("/downloads/quota").json() | {"resets_at": None} == {
         "limit": 2, "used": 1, "remaining": 1, "window_hours": 24, "resets_at": None,
-        "active": 0, "max_active": 2}
+        "active": 0, "max_active": 2, "free_max_genes": 0}
     assert dl(client, _variant(1)).status_code == 200
     assert dl(client, _variant(0)).status_code == 200                        # equal: free
     r = client.post("/downloads", json=_variant(2))
@@ -629,6 +630,26 @@ def test_downloads_per_day_are_capped_per_ip_but_equal_requests_are_free(seq_cli
     other = dl(client, _variant(2), headers={"X-Forwarded-For": "203.0.113.9"})
     assert other.status_code == 200                                          # another client
     assert client.get("/downloads/quota", headers={"X-Forwarded-For": "203.0.113.9"}).json()["used"] == 1
+
+
+def test_small_downloads_do_not_use_the_daily_quota(seq_client, limits):
+    client, _ = seq_client
+    limits.DOWNLOADS_PER_DAY = 1
+    limits.DOWNLOADS_FREE_MAX_GENES = 50                   # TP53 gives 5 genes: free
+    for i in range(3):
+        assert dl(client, _variant(i)).status_code == 200
+    q = client.get("/downloads/quota").json()
+    assert q["used"] == 0 and q["remaining"] == 1 and q["free_max_genes"] == 50
+
+
+def test_downloads_above_the_free_size_still_use_the_quota(seq_client, limits):
+    client, _ = seq_client
+    limits.DOWNLOADS_PER_DAY = 1
+    limits.DOWNLOADS_FREE_MAX_GENES = 4                    # 5 genes: not free
+    assert dl(client, _variant(0)).status_code == 200
+    assert client.get("/downloads/quota").json()["used"] == 1
+    r = client.post("/downloads", json=_variant(1))
+    assert r.status_code == 429 and r.json()["detail"]["code"] == "daily_quota_exceeded"
 
 
 def test_the_quota_window_is_rolling_24_hours(seq_client, limits):
