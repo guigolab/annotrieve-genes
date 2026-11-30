@@ -179,7 +179,7 @@
                 "type": "null"
               }
             ],
-            "description": "cds | transcript | protein",
+            "description": "cds | transcript | protein | genomic",
             "title": "Action"
           },
           "buffer_bp": {
@@ -1450,7 +1450,7 @@
     },
     "/downloads": {
       "post": {
-        "description": "Queue a CDS, transcript or protein FASTA for the genes of a query or an explicit list.\n\nAll downloads wait in one queue (one runs at a time, because of the NCBI request budget). The\nanswer is `202` with the status; poll `GET /downloads/{id}` and fetch `/fasta` when `state`\nis `done`. An equal request returns the download that exists.",
+        "description": "Queue a CDS, transcript, protein or genomic (whole span with introns) FASTA for the genes of a query or an explicit list.\n\nAll downloads wait in one queue (one runs at a time, because of the NCBI request budget). The\nanswer is `202` with the status; poll `GET /downloads/{id}` and fetch `/fasta` when `state`\nis `done`. An equal request returns the download that exists.",
         "operationId": "create_download_downloads_post",
         "parameters": [
           {
@@ -1802,13 +1802,13 @@
             }
           },
           {
-            "description": "cds | transcript | protein: decides which transcripts are eligible (`cds`/`protein` need a CDS)",
+            "description": "cds | transcript | protein | genomic: decides which transcripts are eligible (`cds`/`protein` need a CDS)",
             "in": "query",
             "name": "action",
             "required": false,
             "schema": {
               "default": "cds",
-              "description": "cds | transcript | protein: decides which transcripts are eligible (`cds`/`protein` need a CDS)",
+              "description": "cds | transcript | protein | genomic: decides which transcripts are eligible (`cds`/`protein` need a CDS)",
               "title": "Action",
               "type": "string"
             }
