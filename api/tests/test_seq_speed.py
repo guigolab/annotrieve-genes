@@ -76,7 +76,7 @@ def test_group_failure_retries_each_gene(monkeypatch):
 
     calls = []
 
-    def fake(jobs, req, work, deadline, tm):
+    def fake(jobs, req, work, deadline):
         calls.append(len(jobs))
         if len(jobs) > 1:
             raise GffreadError("gffread_failed", "bad gene in the group")
@@ -86,7 +86,7 @@ def test_group_failure_retries_each_gene(monkeypatch):
 
     monkeypatch.setattr(se, "_gffread_jobs", fake)
     jobs = [SimpleNamespace(gid=f"g{i}") for i in (1, 2, 3)]
-    out = se._run_group(jobs, None, None, 0, None)
+    out = se._run_group(jobs, None, None, 0)
     assert calls == [3, 1, 1, 1]
     assert isinstance(out["g2"], GffreadError) and out["g1"] == {"ok": (b"", 0)} and "g3" in out
 
@@ -98,18 +98,6 @@ def test_unavailable_gffread_is_not_retried(monkeypatch):
         raise GffreadError("gffread_unavailable", "no gffread")
 
     monkeypatch.setattr(se, "_gffread_jobs", fake)
-    out = se._run_group([SimpleNamespace(gid="g1"), SimpleNamespace(gid="g2")], None, None, 0, None)
+    out = se._run_group([SimpleNamespace(gid="g1"), SimpleNamespace(gid="g2")], None, None, 0)
     assert all(isinstance(v, GffreadError) for v in out.values())
 
-
-from tests.test_sequences_api import TP53, dl, seq_client  # noqa: E402,F401
-
-
-def test_download_reports_timings(seq_client):
-    client, _ = seq_client
-    r = dl(client, TP53)
-    assert r.status_code == 200
-    st = client.get(f"/downloads/{r.id}").json()
-    t = st["timings"]
-    assert {"resolve_s", "fetch_s", "gffread_s", "files_s", "write_s", "wait_s", "total_s"} <= set(t)
-    assert t["total_s"] >= t["resolve_s"] >= 0

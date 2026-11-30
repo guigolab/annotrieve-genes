@@ -15,12 +15,11 @@ import logging
 import os
 import shutil
 import tempfile
-import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from helpers.gff_slice import dedupe_gff_lines, shift_gff_lines, write_gff, write_multi_fasta
@@ -60,7 +59,6 @@ class ExportResult:
     n_genes: int
     n_skipped: int
     reasons: dict[str, int]
-    timings: dict[str, float] = field(default_factory=dict)
 
 
 def _clean(text: str) -> str:
@@ -135,21 +133,6 @@ def _cut(res: Resolved, parent: CoalescedWindow, fetched, buffer_bp: int
     return GenomicWindow(w.accession, w.start, w.start + len(cut) - 1), cut
 
 
-class _Timings:
-    """Per-step seconds of one export. ``*_s`` of threaded steps are busy time summed over threads."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.t: Counter = Counter()
-
-    def add(self, key: str, seconds: float) -> None:
-        with self._lock:
-            self.t[key] += seconds
-
-    def as_dict(self) -> dict[str, float]:
-        return {k: round(v, 2) for k, v in sorted(self.t.items())}
-
-
 @dataclass
 class _Prepared:
     """One batch after the local and network steps: ready for gffread."""
@@ -199,10 +182,8 @@ def _group_jobs(jobs: list[_Job]) -> list[list[_Job]]:
     return groups
 
 
-def _gffread_jobs(jobs: list[_Job], req: SeqRequest, work: Path, deadline: float,
-                  tm: _Timings) -> dict[str, dict[str, tuple[bytes, int]]]:
+def _gffread_jobs(jobs: list[_Job], req: SeqRequest, work: Path, deadline: float) -> dict[str, dict[str, tuple[bytes, int]]]:
     """One gffread call for ``jobs``: {gid: {transcript_id: (record, length)}}."""
-    t0 = time.monotonic()
     lines: list[str] = []
     seqs: list[tuple[str, str]] = []
     headers: dict[str, str] = {}
@@ -225,37 +206,33 @@ def _gffread_jobs(jobs: list[_Job], req: SeqRequest, work: Path, deadline: float
         if remaining <= 0:
             raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
                            status=504)
-        t1 = time.monotonic()
         run_gffread(gff_path=gff, fasta_path=fa, out_path=raw, action=req.action,
                     buffer_bp=jobs[0].buffer_bp, include_exon_coords=req.include_exon_coords,
                     timeout_s=min(float(settings.GFFREAD_TIMEOUT_S), max(1.0, remaining)))
-        t2 = time.monotonic()
         got = parse_fasta_records(raw, header_for_id=headers)
         if len(got) != expected:
             raise GffreadError("gffread_failed",
                                f"gffread returned {len(got)} records, expected {expected}")
         out = {job.gid: {c.transcript_id: got[c.transcript_id] for c in job.res.chosen}
                for job in jobs}
-        tm.add("gffread_s", t2 - t1)
-        tm.add("files_s", (t1 - t0) + (time.monotonic() - t2))
         return out
     finally:
         for p in (gff, fa, raw, Path(str(fa) + ".fai")):
             p.unlink(missing_ok=True)
 
 
-def _run_group(jobs: list[_Job], req: SeqRequest, work: Path, deadline: float, tm: _Timings
+def _run_group(jobs: list[_Job], req: SeqRequest, work: Path, deadline: float
                ) -> dict[str, "dict | GffreadError"]:
     """Run a group; if gffread fails on it, retry the genes one by one so only the bad one is lost."""
     try:
-        return _gffread_jobs(jobs, req, work, deadline, tm)
+        return _gffread_jobs(jobs, req, work, deadline)
     except GffreadError as exc:
         if len(jobs) == 1 or exc.code == "gffread_unavailable":
             return {job.gid: exc for job in jobs}
     out: dict[str, dict | GffreadError] = {}
     for job in jobs:
         try:
-            out.update(_gffread_jobs([job], req, work, deadline, tm))
+            out.update(_gffread_jobs([job], req, work, deadline))
         except GffreadError as exc:
             out[job.gid] = exc
     return out
@@ -297,7 +274,6 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
     Memory: two batches of NCBI windows, up to ``SEQUENCES_RESOLVE_WORKERS`` open GFF indexes, and
     up to ``SEQUENCES_GFFREAD_WORKERS`` gffread children (each capped by ``GFFREAD_MAX_DATA_MB``).
     """
-    t_start = time.monotonic()
     deadline = deadline if deadline is not None else (time.monotonic() + float(settings.SEQUENCES_DEADLINE_S))
     out_dir.mkdir(parents=True, exist_ok=True)
     n_resolvers = max(1, int(settings.SEQUENCES_RESOLVE_WORKERS))
@@ -307,7 +283,6 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
     fasta_part, manifest_part = out_dir / "result.fa.part", out_dir / "manifest.tsv.part"
     counts: Counter = Counter()
     reasons: Counter = Counter()
-    tm = _Timings()
     n_genes = n_seq = 0
     gene_counter = 0
     work_root = Path(tempfile.mkdtemp(prefix="seq-", dir=out_dir))
@@ -327,7 +302,6 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
         if time.monotonic() > deadline:
             raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
                            status=504)
-        t0 = time.monotonic()
         slots: list = [None] * len(batch)
         buckets: list[list[int]] = [[] for _ in resolvers]
         for i, (ref, gene, reason) in enumerate(batch):
@@ -350,14 +324,11 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
         else:
             list(rpool.map(work, active))
         release_memory()
-        t1 = time.monotonic()
-        tm.add("resolve_s", t1 - t0)
 
         ok = [r for _, _, r, reason, _ in slots if r is not None and not reason]
         parent, fetched = ({}, {})
         if ok:
             parent, fetched = _fetch_windows([r.window for r in ok], deadline)
-        tm.add("fetch_s", time.monotonic() - t1)
         return _Prepared(slots, parent, fetched)
 
     try:
@@ -369,8 +340,7 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
 
             def process(prep: _Prepared) -> None:
                 nonlocal n_seq, gene_counter
-                t0 = time.monotonic()
-                if t0 > deadline:
+                if time.monotonic() > deadline:
                     raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
                                    status=504)
                 limit = int(settings.SEQUENCES_MAX_SEQUENCES)
@@ -400,13 +370,12 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                 groups = _group_jobs(jobs)
                 if len(groups) <= 1:
                     for g in groups:
-                        results.update(_run_group(g, req, work_root, deadline, tm))
+                        results.update(_run_group(g, req, work_root, deadline))
                 else:
-                    for out in gpool.map(lambda g: _run_group(g, req, work_root, deadline, tm),
+                    for out in gpool.map(lambda g: _run_group(g, req, work_root, deadline),
                                          groups):
                         results.update(out)
 
-                t1 = time.monotonic()
                 for entry in plan:
                     if isinstance(entry, tuple):
                         ref, gene, reason, message, res = entry
@@ -426,8 +395,6 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                         manifest.write(_row(entry.ref, entry.gene.annotation_id, entry.gene.symbol,
                                             "ok", cand.transcript_id, entry.res.rule,
                                             entry.res.n_candidates, "", length, ""))
-                tm.add("write_s", time.monotonic() - t1)
-                tm.add("process_s", time.monotonic() - t0)
 
             pending: tuple | None = None
 
@@ -435,9 +402,7 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                 nonlocal pending, n_genes
                 fut, size = pending
                 pending = None
-                t = time.monotonic()
                 prep = fut.result()
-                tm.add("wait_s", time.monotonic() - t)
                 process(prep)
                 n_genes += size
                 if progress:
@@ -472,8 +437,5 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
     fasta_path, manifest_path = out_dir / "result.fa", out_dir / "manifest.tsv"
     os.replace(fasta_part, fasta_path)
     os.replace(manifest_part, manifest_path)
-    timings = tm.as_dict()
-    timings["total_s"] = round(time.monotonic() - t_start, 2)
-    logger.info("export timings %s", timings)
     return ExportResult(fasta_path, manifest_path, n_seq, n_genes, counts["skipped"],
-                        dict(reasons), timings)
+                        dict(reasons))
