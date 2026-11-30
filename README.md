@@ -363,6 +363,7 @@ While a new version is being built, three version directories exist at once: the
 Setup on the server:
 - The container must be able to write `/data/annotrieve/gene_corpus`. Set `GENE_CORPUS_UID` and `GENE_CORPUS_GID` in `.env` to the folder's owner (`stat -c '%u %g' /data/annotrieve/gene_corpus`). The default is 1000:1000.
 - Start it with `docker compose up -d --build annotrieve-xrefs-sync`.
+- The API and the sync use one image, `annotrieve-xrefs:latest` (about 245 MB), built once from `api/Dockerfile`. It holds the prebuilt gffread 0.12.9 binary (pinned by checksum; 0.12.9 is the first release with `-u`, which the genomic download needs) and the Python packages without pip or pysam's compile-only sources. Nothing is compiled during the build.
 
 Useful commands:
 - `docker logs annotrieve-xrefs-sync` shows the next scheduled run and each sync's log.

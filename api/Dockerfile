@@ -1,32 +1,32 @@
-# Multi-stage: build gffread, then slim runtime with pysam + API.
-FROM debian:bookworm-slim AS gffread-build
+# syntax=docker/dockerfile:1.7
+# Two stages on the same slim Python base (one base image on the server's local disk):
+#   build    gffread (official prebuilt binary, checksum-pinned) and the Python packages in a
+#            virtualenv, without pip/setuptools and without pysam's compile-only sources;
+#   runtime  the base image plus those two, the API and gene_corpus. No compiler anywhere.
 
-ENV DEBIAN_FRONTEND=noninteractive
-# Pin known-good gffread (gclib submodule required).
-ARG GFFREAD_REF=v0.12.7
-ARG GCLIB_REF=v0.12.7
+FROM python:3.11-slim-bookworm AS build
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        git \
-        g++ \
-        make \
-    && rm -rf /var/lib/apt/lists/*
+# gffread 0.12.9: first release with -u (whole transcript span), used by the "genomic" download.
+# Remote ADD files are not unpacked; the checksum is verified before the layer is used.
+ADD --checksum=sha256:3effcbb3ccf5a76305887df0d39feb69160aed6091e42f173bb0ebf422f18d17 \
+    https://github.com/gpertea/gffread/releases/download/v0.12.9/gffread-0.12.9.Linux_x86_64.tar.gz \
+    /tmp/gffread.tar.gz
+RUN tar -xzf /tmp/gffread.tar.gz -C /tmp \
+    && install -m 0755 /tmp/gffread-0.12.9.Linux_x86_64/gffread /usr/local/bin/gffread \
+    && help="$(gffread -h 2>&1 || true)" \
+    && for opt in -x -w -y -W -u; do \
+           printf '%s\n' "$help" | grep -qE -- "(^|[[:space:]])${opt}([[:space:]]|$)" \
+               || { echo "gffread lacks ${opt}"; exit 1; }; \
+       done \
+    && printf '%s\n' "$help" | grep -qF -- '--w-add'
 
-WORKDIR /src
-RUN git clone --depth 1 --branch "${GFFREAD_REF}" \
-        https://github.com/gpertea/gffread.git gffread \
-    && git clone --depth 1 --branch "${GCLIB_REF}" \
-        https://github.com/gpertea/gclib.git gclib \
-    && make -C gffread \
-    && test -x gffread/gffread \
-    && (./gffread/gffread -h 2>&1 || true) | grep -E -- '-x' \
-    && (./gffread/gffread -h 2>&1 || true) | grep -E -- '-w' \
-    && (./gffread/gffread -h 2>&1 || true) | grep -E -- '-y' \
-    && (./gffread/gffread -h 2>&1 || true) | grep -E -- '-W' \
-    && (./gffread/gffread -h 2>&1 || true) | grep -F -- '--w-add' \
-    && (./gffread/gffread -h 2>&1 || true) | grep -E -- '(^|[[:space:]])-u([[:space:]]|$)' \
-    && cp gffread/gffread /usr/local/bin/gffread
+COPY api/requirements.txt /tmp/requirements.txt
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
+    && /opt/venv/bin/pip uninstall -y -q pip setuptools \
+    && site=/opt/venv/lib/python3.11/site-packages \
+    && rm -rf "$site/pysam/include" \
+    && find "$site/pysam" -type f \( -name '*.c' -o -name '*.h' -o -name '*.pyx' -o -name '*.pxd' \) -delete
 
 
 FROM python:3.11-slim-bookworm
@@ -34,6 +34,7 @@ FROM python:3.11-slim-bookworm
 ENV PYTHONUNBUFFERED=1
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONPATH=/home/appuser
+ENV PATH=/opt/venv/bin:$PATH
 
 ARG USER_ID=1000
 ARG GROUP_ID=1000
@@ -50,16 +51,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=gffread-build /usr/local/bin/gffread /usr/local/bin/gffread
-RUN gffread -h >/dev/null 2>&1 || gffread -h 2>&1 | head -5
+COPY --from=build /usr/local/bin/gffread /usr/local/bin/gffread
+COPY --from=build /opt/venv /opt/venv
 
 WORKDIR /home/appuser/app
 
 # Build context is the repository root.
-COPY api/requirements.txt .
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
-
 COPY api/ .
 COPY gene_corpus /home/appuser/gene_corpus
 

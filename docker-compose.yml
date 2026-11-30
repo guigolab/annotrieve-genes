@@ -27,6 +27,8 @@ services:
       - annotrieve-xrefs-api
 
   annotrieve-xrefs-api:
+    # One image for the API and the sync service: the server keeps a single copy.
+    image: annotrieve-xrefs:latest
     build:
       context: .
       dockerfile: api/Dockerfile
@@ -90,6 +92,8 @@ services:
   # API picks up by itself. Same image as the API. Run one now:
   #   docker compose exec annotrieve-xrefs-sync python -m gene_corpus.sync --work-dir /data/gene_corpus --files-root /data/annotations
   annotrieve-xrefs-sync:
+    # Same image as the API (same build, same tag: built once, stored once).
+    image: annotrieve-xrefs:latest
     build:
       context: .
       dockerfile: api/Dockerfile
