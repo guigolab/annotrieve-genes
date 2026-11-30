@@ -263,7 +263,8 @@ def create_download(body: DownloadBody, request: Request,
             raise HTTPException(status_code=404, detail=error_detail(
                 "no_genes_matched", "no gene matches the request", terms=src.terms()))
         size = counted.n_genes
-        if req.can_give_several_per_gene:
+        if req.can_give_several_per_gene and counted.n_genes <= int(
+                settings.SEQUENCES_PRECOUNT_MAX_GENES):
             # One gene can give several sequences: count them (local GFF reads, no network) and
             # refuse before queueing.
             limit = int(settings.SEQUENCES_MAX_SEQUENCES)

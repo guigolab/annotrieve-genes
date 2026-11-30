@@ -90,8 +90,12 @@ class Settings:
     # Downloads (FASTA) endpoint.
     # A download (POST /downloads) holds at most this many genes and this many sequences (a gene
     # gives one sequence unless the transcript rule keeps several).
-    SEQUENCES_MAX_GENES: int = _env_int("SEQUENCES_MAX_GENES", 1000)
-    SEQUENCES_MAX_SEQUENCES: int = _env_int("SEQUENCES_MAX_SEQUENCES", 1000)
+    SEQUENCES_MAX_GENES: int = _env_int("SEQUENCES_MAX_GENES", 5000)
+    SEQUENCES_MAX_SEQUENCES: int = _env_int("SEQUENCES_MAX_SEQUENCES", 5000)
+    # POST /downloads counts the sequences of a request that can give several per gene before
+    # queueing (local GFF reads, inside the HTTP request). Above this many genes it is skipped, so the
+    # request stays short; the runner still refuses a job that goes over SEQUENCES_MAX_SEQUENCES.
+    SEQUENCES_PRECOUNT_MAX_GENES: int = _env_int("SEQUENCES_PRECOUNT_MAX_GENES", 1000)
     SEQUENCES_PLAN_MAX_GENES: int = _env_int("SEQUENCES_PLAN_MAX_GENES", 200)
     # Concurrent GFF-reading requests (/transcripts, the sequence count of POST /downloads) per worker.
     SEQUENCES_PLAN_MAX_INFLIGHT: int = _env_int("SEQUENCES_PLAN_MAX_INFLIGHT", 3)
@@ -139,7 +143,7 @@ class Settings:
     SEQUENCES_MAX_WINDOW_BP: int = _env_int("SEQUENCES_MAX_WINDOW_BP", 5_000_000)
     SEQUENCES_COALESCE_GAP_BP: int = _env_int("SEQUENCES_COALESCE_GAP_BP", 10_000)
     SEQUENCES_CACHE_MB: int = _env_int("SEQUENCES_CACHE_MB", 32)
-    SEQUENCES_DEADLINE_S: float = _env_float("SEQUENCES_DEADLINE_S", 1800.0)
+    SEQUENCES_DEADLINE_S: float = _env_float("SEQUENCES_DEADLINE_S", 3600.0)
     # Data-size limit (MB) of each gffread child; it is also the first process the kernel kills when
     # the container runs out of memory. 0 = no limit.
     GFFREAD_MAX_DATA_MB: int = _env_int("GFFREAD_MAX_DATA_MB", 128)
