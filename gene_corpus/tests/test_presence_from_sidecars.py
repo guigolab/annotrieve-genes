@@ -29,7 +29,7 @@ def corpus(tmp_path, n=5):
     make_shard(root, "stale", genes=genes(1), xrefs=[(1, "symbol", "tp53", None, "gff", 0)])
     ids = [f"ann{i}" for i in range(n)] + ["nonames"]       # "stale" is not in the catalogue
     rep = tmp_path / "report.tsv"
-    rep.write_text("\n".join(tsv(*[(a, "GCF_1", "n", "o", 9606, "RefSeq", "p", "2024-01-01", "1;9606")
+    rep.write_text("\n".join(tsv(*[(a, "GCF_000001405.40", "GRCh38", "Homo sapiens", 9606, "RefSeq", "p", "2024-01-01", "1;9606")
                                    for a in ids])) + "\n")
     assert serve_build_main(["sidecars", "--work-dir", str(work), "--workers", "1"]) == 0
     assert serve_build_main(["catalogue", "--work-dir", str(work), "--tsv-file", str(rep)]) == 0

@@ -245,16 +245,14 @@ def _cmd_sidecars(args) -> int:
                  f"written={written:,} failed={counts[STATUS_FAILED]} peak_rss={peak_rss:.0f}MiB")
 
     try:
-        if args.workers <= 1:
-            _init_worker(args.max_worker_mib)
-            for i, task in enumerate(tasks, 1):
-                handle(_work(task), i)
-        else:
-            with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker,
-                                     initargs=(args.max_worker_mib,)) as ex:
-                # ordered results: ordinals are assigned in sorted shard order, deterministically
-                for i, res in enumerate(ex.map(_work, tasks, chunksize=4), 1):
-                    handle(res, i)
+        # Always in worker processes, also for --workers 1: the memory cap (_init_worker) must
+        # apply to a worker, never to this process (it cannot be lifted once set, and a capped
+        # process cannot start threads: in a test session it broke later tests).
+        with ProcessPoolExecutor(max_workers=max(1, args.workers), initializer=_init_worker,
+                                 initargs=(args.max_worker_mib,)) as ex:
+            # ordered results: ordinals are assigned in sorted shard order, deterministically
+            for i, res in enumerate(ex.map(_work, tasks, chunksize=4), 1):
+                handle(res, i)
     except KeyboardInterrupt:
         interrupted = True
         _log("interrupted: saving progress (a re-run continues where this stopped)")

@@ -171,14 +171,14 @@ def test_points_of_one_clade(dist_client) -> None:
     body = dist_client.get(f"/distributions/{MAMMALS}/points", params={"name": "tp53"}).json()
     assert body["fields"] == ["annotation_id", "taxid", "length", "copies", "via"]
     assert body["taxid"] == MAMMALS and body["name"] == "tp53" and body["n_annotations"] == 3
-    # (the shard fixture stores taxid 9606 for every annotation)
-    assert body["rows"] == [["m0", 9606, 1000.0, 1, 0], ["m1", 9606, 3000.0, 2, 0],
-                            ["m2", 9606, 500.0, 1, 1]]
+    # taxids come from the report: Annotrieve's catalogue wins over the shard's own (9606 for all)
+    assert body["rows"] == [["m0", 9606, 1000.0, 1, 0], ["m1", 10090, 3000.0, 2, 0],
+                            ["m2", 9913, 500.0, 1, 1]]
     assert body["total"] == 3
     off = dist_client.get(f"/distributions/{MAMMALS}/points", params={"name": "tp53", "alias": "off"}).json()
     assert [r[0] for r in off["rows"]] == ["m0", "m1"]
     birds = dist_client.get(f"/distributions/{BIRDS}/points", params={"name": "tp53"}).json()
-    assert birds["rows"] == [["b0", 9606, 10000.0, 1, 0]]
+    assert birds["rows"] == [["b0", 9031, 10000.0, 1, 0]]
 
 
 def test_points_agree_with_the_summary(dist_client) -> None:
