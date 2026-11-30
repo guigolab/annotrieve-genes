@@ -2,9 +2,9 @@
 Manifest: the record of which annotations are indexed and under which ordinal.
 
 ``manifest.sqlite``. Ordinals are assigned
-once and never reused. This module does **not** reconcile against Annotrieve
-(decision D6, postponed): it registers the shards found on disk and stores the
-catalogue metadata loaded by ``gene_corpus.sql.catalogue``.
+once and never reused. This module registers the shards found on disk and stores the
+catalogue metadata loaded by ``gene_corpus.sql.catalogue``; reconciling with Annotrieve
+(new and removed annotations) is done by the weekly ``gene_corpus.sync``.
 
 Work is split so it can run in parallel without SQLite write contention:
 

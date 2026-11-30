@@ -358,7 +358,7 @@ def build_loci(
         meta = {
             "schema_version": str(SCHEMA_VERSION),
             "data_version": pmeta["data_version"],
-            "built_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "n_names": str(n_names),
             "n_loci": str(n_loci),
             "n_annotations_with_names": str(len(named)),
@@ -450,7 +450,7 @@ def build_ref_index(loci_file: Path, out_file: Path, *, tmp_dir: Path, verify_sa
         n_genes = out.execute("SELECT COUNT(*) FROM ref").fetchone()[0]
         out.executemany("INSERT INTO meta VALUES (?,?)", [
             ("data_version", meta["data_version"]), ("n_genes", str(n_genes)),
-            ("built_at", time.strftime("%Y-%m-%dT%H:%M:%S"))])
+            ("built_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))])
         out.commit()
 
         # Every sampled gene must resolve to a real locus row.

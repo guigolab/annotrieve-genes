@@ -297,7 +297,7 @@ How much of each clade a name search can reach: per taxid (at most 500), `n_anno
 
 ### `GET /health`
 
-Readiness of the published index: `status`, `data_version`, `index` (`ram` or `disk`), `lookup`, `loci`. When the build recorded them, `corpus` gives `n_annotations` and `n_annotations_with_names` (annotations whose GFF carries at least one gene name), so a client can say how much of the corpus a name search can reach. `503` with `status: unavailable` when nothing is published.
+Readiness of the published index: `status`, `data_version`, `index` (`ram` or `disk`), `lookup`, `loci`. When the build recorded them, `corpus` gives `n_annotations` and `n_annotations_with_names` (annotations whose GFF carries at least one gene name), so a client can say how much of the corpus a name search can reach, `built_at` gives when the index was built (UTC) and `catalogue_date` when the Annotrieve report it mirrors was read. Once the [weekly sync](#weekly-sync-with-annotrieve) has run, `sync` gives its `started_at`, `finished_at`, `outcome` (`published`, `unchanged` or `failed`), `failed_step` and `data_version`; a failed sync does not change `status`, since the published index still serves. `503` with `status: unavailable` when nothing is published.
 
 ## Building the served files
 
@@ -315,9 +315,60 @@ PYTHONPATH=. python -m gene_corpus.serve_build loci      --work-dir /data/gene_c
 PYTHONPATH=. python -m gene_corpus.serve_build loci-ref  --work-dir /data/gene_corpus   # loci_ref.sqlite
 ```
 
-`data_version` hashes the indexed data and the files' schema version (`SCHEMA_VERSION` in `gene_corpus/sql/serve_presence.py`), so a schema change publishes as a new `v<data_version>/` even when the data did not change. `loci` and `loci-ref` carry the presence build's `data_version` and the API refuses a mismatch: after `build`, always run both again.
+Annotrieve's report wins for each annotation's taxid, organism, assembly, release date, lineage and, with `catalogue --files-root`, its GFF path (`<files-root>/<bgzip_path>`); the shard's own value is kept only where the report leaves a field empty.
+
+`data_version` fingerprints the build's inputs: every column of every annotation row in the build (including GFF path and shard and sidecar fingerprints), its lineage and the files' schema version (`SCHEMA_VERSION` in `gene_corpus/sql/serve_presence.py`). It is known before building, a metadata-only change (a moved file, a corrected taxid) is a new version, and a schema change publishes as a new `v<data_version>/` even when the data did not change. `loci` and `loci-ref` carry the presence build's `data_version` and the API refuses a mismatch: after `build`, always run both again.
+
+To publish only when all three files are ready, stage instead: `build --no-publish` writes `v<data_version>/presence.sqlite` and leaves `current` alone, `loci --version-dir <dir>` builds `loci.sqlite` and `loci_ref.sqlite` into it, and `publish --version-dir <dir>` checks that the three are full builds with one `data_version` before switching `current`.
 
 `serve_build status` shows the manifest counts and `serve_build missing` lists catalogue annotations without a shard. Every command streams its input and keeps memory small (see `CLAUDE.md`); older `v<data_version>` directories stay in place until you remove them (`tools/free_disk.py`).
+
+### Weekly sync with Annotrieve
+
+`gene_corpus.sync` keeps the index a mirror of what Annotrieve serves. A systemd timer runs it every Monday at 01:00 Europe/Madrid, after Annotrieve's weekly import (Saturday 00:00) and its record and file updates (Sunday 03:00 and 04:00):
+
+```bash
+PYTHONPATH=. python3 -m gene_corpus.sync --work-dir /data/annotrieve/gene_corpus --files-root /data/annotrieve/files
+```
+
+One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`; a second run exits 75):
+
+1. **catalogue**: fetch the annotation report (kept as `serve/sync/report.tsv`) and load it. The report wins for metadata. Added, removed and changed annotations are counted against last week's report.
+2. **harvest**: only new annotations, meaning catalogue ids from Ensembl, GenBank or RefSeq that have no shard on disk. A failure is logged, the run continues, and the id is tried again next week.
+3. **sidecars**: incremental over all shards.
+4. **absence**: per annotation, count the syncs in a row that did not find it in the catalogue.
+5. **predict**: compute the `data_version` of the inputs. If it equals the published one, the outcome is `unchanged` and nothing is built.
+6. **stage**: `build --no-publish`, `loci` and `loci-ref` into `serve/v<data_version>/`.
+7. **publish**: check that the three files agree, then switch `serve/current` once. The API picks up the change with no restart.
+8. **cleanup**:
+   - Delete shards missing from 4 syncs in a row (`--remove-after`). The row stays as `removed`, so the same annotation coming back is harvested again under its old ordinal.
+   - After a publish, delete version directories other than the new one and the one it replaced.
+
+An annotation that leaves the catalogue is out of the index at the next publish. Only its files wait the 4 weeks.
+
+A failed step leaves `current` as it was, deletes the staged directory and exits 1. Each run writes `serve/sync/<UTC time>.json` (the last 26 are kept) and `serve/sync_status.json`, which `/health` shows as `sync`.
+
+The heavy steps run as child processes, each within the memory budget, and the systemd unit caps the whole run at 2 GB. The first sync after an upgrade always publishes a new version, because `data_version` is computed differently.
+
+Install on the host (unit files in `deploy/systemd/`):
+
+```bash
+sudo mkdir -p /etc/annotrieve-xrefs
+sudo cp deploy/systemd/sync.env.example /etc/annotrieve-xrefs/sync.env    # check the two paths
+sudo cp deploy/systemd/annotrieve-xrefs-sync.service deploy/systemd/annotrieve-xrefs-sync.timer /etc/systemd/system/
+sudo systemctl edit annotrieve-xrefs-sync    # set User= and WorkingDirectory= (this checkout)
+sudo systemctl daemon-reload
+sudo systemctl enable --now annotrieve-xrefs-sync.timer
+```
+
+The unit's settings:
+- `User=` must be the account that owns `/data/annotrieve/gene_corpus`.
+- `WorkingDirectory=` must be this repository checkout, since `python3 -m gene_corpus.sync` runs from it.
+
+Useful commands:
+- `systemctl list-timers annotrieve-xrefs-sync.timer` shows the next run.
+- `sudo systemctl start annotrieve-xrefs-sync` runs a sync now.
+- `journalctl -u annotrieve-xrefs-sync` shows the logs.
 
 ---
 

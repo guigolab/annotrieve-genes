@@ -308,7 +308,7 @@ def build_from_sidecars(
             meta = {
                 "schema_version": str(SCHEMA_VERSION),
                 "data_version": data_version,
-                "built_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "source": "sidecars",
                 "manifest": str(manifest_path),
                 "n_annotations": str(len(rows)),

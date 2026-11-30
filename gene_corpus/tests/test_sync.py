@@ -190,3 +190,24 @@ def test_a_second_run_waits_for_the_lock(env, tmp_path):
         fcntl.flock(fh, fcntl.LOCK_EX)
         code = sync_mod.main(["--work-dir", str(work), "--files-root", "/f", "--lock-file", str(lock)])
     assert code == 75
+
+
+def test_relative_paths_reach_the_child_processes(env, monkeypatch):
+    work, tmp = env
+    monkeypatch.chdir(tmp)
+    seen = []
+
+    def run(module, args):
+        seen.append(args)
+        return Fake(work)(module, args)
+
+    rep = tmp / "report.tsv"
+    rep.write_text("\n".join([HEADER, row("a0"), row("a1")]) + "\n")
+    args = sync_mod.build_parser().parse_args([
+        "--work-dir", "corpus", "--files-root", "files", "--report-file", "report.tsv",
+        "--sidecar-workers", "1"])
+    assert sync_mod.sync(args, run=run)["outcome"] == "published"
+    for a in seen:
+        assert Path(a[a.index("--work-dir") + 1]).is_absolute()
+    gff = manifest(work).execute("SELECT gff_path FROM annotation WHERE annotation_id='a0'").fetchone()[0]
+    assert gff == str(tmp / "files") + "/10090/GCF_9/x.gff.gz"

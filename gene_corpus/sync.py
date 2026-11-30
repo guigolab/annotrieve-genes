@@ -185,7 +185,11 @@ def _keep_last_reports(sync_dir: Path, keep: int) -> None:
 # the run
 # --------------------------------------------------------------------------
 def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
-    work: Path = args.work_dir
+    # Child processes run from the repository root: every path they get must be absolute.
+    work: Path = args.work_dir.resolve()
+    args.files_root = Path(os.path.abspath(args.files_root))
+    if args.report_file is not None:
+        args.report_file = args.report_file.resolve()
     per_gff = work / "per_gff"
     out_dir = work / "serve"
     sync_dir = out_dir / "sync"
