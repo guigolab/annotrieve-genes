@@ -190,6 +190,7 @@ def _payload(request: Request, rid: str, st: dict) -> dict:
         "error": st.get("error"), "links": links,
     }
     if state == "done":
+        out["timings"] = st.get("timings")      # seconds per step; see seq_export._Timings
         keep = (int(settings.DOWNLOAD_KEEP_AFTER_FETCH_S) if st.get("downloaded_at")
                 else int(settings.DOWNLOAD_KEEP_UNFETCHED_S))
         out["expires_at"] = (st.get("downloaded_at") or st.get("updated", 0)) + keep

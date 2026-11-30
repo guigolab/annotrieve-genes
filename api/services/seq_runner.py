@@ -133,10 +133,11 @@ def run_download(rid: str, *, interruptible: bool = False) -> None:
         size = _gzip_fasta(d)
         write_status(rid, state="done", n_sequences=result.n_sequences, n_genes=result.n_genes,
                      n_skipped=result.n_skipped, reasons=result.reasons, size_bytes=size,
-                     data_version=data_version, done=result.n_genes, error=None)
-        logger.info("download %s genes=%d seqs=%d skipped=%d bytes=%d wall_s=%.1f", rid,
+                     data_version=data_version, done=result.n_genes, timings=result.timings,
+                     error=None)
+        logger.info("download %s genes=%d seqs=%d skipped=%d bytes=%d wall_s=%.1f timings=%s", rid,
                     result.n_genes, result.n_sequences, result.n_skipped, size,
-                    time.monotonic() - t0)
+                    time.monotonic() - t0, result.timings)
     except Cancelled:
         shutil.rmtree(d, ignore_errors=True)
         logger.info("download %s cancelled", rid)

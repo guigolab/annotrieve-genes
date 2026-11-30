@@ -66,11 +66,12 @@ _SKIP_MESSAGES = {
 class GeneResolver:
     """Caches annotation files and accession lookups across the genes of one request."""
 
-    def __init__(self, action: str, rule: Rule, buffer_bp: int) -> None:
+    def __init__(self, action: str, rule: Rule, buffer_bp: int, *,
+                 trim_on_evict: bool = True) -> None:
         self.action = action
         self.rule = rule
         self.buffer_bp = buffer_bp
-        self.tabix = TabixCache(max_handles=1)
+        self.tabix = TabixCache(max_handles=1, trim_on_evict=trim_on_evict)
         self._files: dict[int, AnnotationFiles | AnnotationFilesError] = {}
         self._accessions: dict[tuple[int, str], str | AnnotationFilesError] = {}
 

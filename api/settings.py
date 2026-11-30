@@ -96,6 +96,11 @@ class Settings:
     # Concurrent GFF-reading requests (/transcripts, the sequence count of POST /downloads) per worker.
     SEQUENCES_PLAN_MAX_INFLIGHT: int = _env_int("SEQUENCES_PLAN_MAX_INFLIGHT", 3)
     SEQUENCES_BATCH_GENES: int = _env_int("SEQUENCES_BATCH_GENES", 25)
+    # Threads of one download: GFF resolving (one open index each, up to SEQUENCES_MAX_INDEX_MB) and
+    # gffread children (up to GFFREAD_MAX_DATA_MB each). Worst case in RAM, about
+    # RESOLVE_WORKERS * 256 MB + GFFREAD_WORKERS * 128 MB (about 1.3 GB with the defaults).
+    SEQUENCES_RESOLVE_WORKERS: int = _env_int("SEQUENCES_RESOLVE_WORKERS", 3)
+    SEQUENCES_GFFREAD_WORKERS: int = _env_int("SEQUENCES_GFFREAD_WORKERS", 4)
     # Downloads (requests, status, gzipped FASTA, quota ledger) live here, shared by all workers.
     SEQUENCES_RESULTS_DIR: str = os.getenv("SEQUENCES_RESULTS_DIR", "")
     # How long files stay: after the first complete download, if never downloaded, if failed.

@@ -43,6 +43,25 @@ def limit_child() -> None:
         pass
 
 
+_OOM_WRAPPER = 'echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"'
+
+
+def _limited(cmd: list[str]) -> tuple[list[str], bool]:
+    """
+    ``cmd`` wrapped so the child gets the data limit and the OOM score without ``preexec_fn``.
+
+    ``preexec_fn`` forces a fork() of the whole Python process for every gffread and is unsafe in a
+    multithreaded program; ``prlimit`` + ``sh`` let subprocess use posix_spawn/vfork instead. When
+    ``prlimit`` is missing the old ``preexec_fn`` path is kept: ``(cmd, True)``.
+    """
+    limit = int(settings.GFFREAD_MAX_DATA_MB) * 1024 * 1024
+    prlimit = shutil.which("prlimit")
+    if prlimit is None:
+        return cmd, True
+    head = [prlimit, f"--data={limit}"] if limit > 0 else []
+    return [*head, "sh", "-c", _OOM_WRAPPER, "sh", *cmd], False
+
+
 def gffread_bin() -> str:
     configured = (settings.GFFREAD_BIN or "gffread").strip() or "gffread"
     if "/" in configured or configured.startswith("."):
@@ -101,6 +120,7 @@ def run_gffread(
     timeout = (
         settings.GFFREAD_TIMEOUT_S if timeout_s is None else float(timeout_s)
     )
+    cmd, use_preexec = _limited(cmd)
     try:
         proc = subprocess.run(
             cmd,
@@ -109,7 +129,7 @@ def run_gffread(
             text=True,
             timeout=timeout,
             check=False,
-            preexec_fn=limit_child,
+            preexec_fn=limit_child if use_preexec else None,
         )
     except subprocess.TimeoutExpired as exc:
         raise GffreadError(
@@ -207,4 +227,52 @@ def split_fasta_to_record_files(
     finally:
         if current_fh is not None:
             current_fh.close()
+    return result
+
+
+def parse_fasta_records(
+    in_path: Path,
+    *,
+    header_for_id: dict[str, str],
+) -> dict[str, tuple[bytes, int]]:
+    """
+    Read a gffread output file and rewrite the headers, in memory.
+
+    Returns ``{transcript_id: (record bytes, sequence length)}``. The file holds the transcripts
+    of a few genes (windows are capped at 1 Mbp), so one call keeps a few MiB at most. It replaces
+    :func:`split_fasta_to_record_files` on the export path: no per-record files on the NFS scratch.
+    """
+    result: dict[str, tuple[bytes, int]] = {}
+    parts: list[bytes] = []
+    length = 0
+    current: str | None = None
+
+    def close() -> None:
+        if current is not None:
+            result[current] = (b"".join(parts), length)
+
+    with open(in_path, "rb") as src:
+        for line in src:
+            if line.startswith(b">"):
+                close()
+                text = line[1:].decode("utf-8", "replace").strip()
+                token = text.split()[0] if text else ""
+                tid = token.split("|")[0]
+                header = header_for_id.get(tid)
+                if header is None and token != tid:
+                    header = header_for_id.get(token)
+                    if header is not None:
+                        tid = token
+                if header is None:
+                    raise GffreadError("gffread_failed",
+                                       f"unexpected gffread record id {token!r}",
+                                       transcript_id=token)
+                if tid in result:
+                    raise GffreadError("gffread_failed",
+                                       f"duplicate gffread record id {tid!r}", transcript_id=tid)
+                current, parts, length = tid, [f">{header}\n".encode()], 0
+            elif current is not None:
+                parts.append(line)
+                length += len(line.strip())
+    close()
     return result

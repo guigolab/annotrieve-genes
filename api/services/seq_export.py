@@ -15,22 +15,23 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from helpers.gff_slice import dedupe_gff_lines, shift_gff_lines, write_fasta, write_gff
+from helpers.gff_slice import dedupe_gff_lines, shift_gff_lines, write_gff, write_multi_fasta
 from helpers.gffread_runner import (
     GffreadError,
     SequenceAction,
-    count_fasta_records,
+    parse_fasta_records,
     run_gffread,
-    split_fasta_to_record_files,
 )
 from helpers.ncbi_eutils import NcbiError, get_ncbi_client
+from helpers.tabix_fetch import release_memory
 from helpers.windows import CoalescedWindow, GenomicWindow, coalesce_windows, slice_sequence
 from services.seq_genes import Gene
 from services.seq_request import SeqRequest
@@ -59,6 +60,7 @@ class ExportResult:
     n_genes: int
     n_skipped: int
     reasons: dict[str, int]
+    timings: dict[str, float] = field(default_factory=dict)
 
 
 def _clean(text: str) -> str:
@@ -133,35 +135,130 @@ def _cut(res: Resolved, parent: CoalescedWindow, fetched, buffer_bp: int
     return GenomicWindow(w.accession, w.start, w.start + len(cut) - 1), cut
 
 
-def _run_gffread(res: Resolved, window: GenomicWindow, sequence: str, req: SeqRequest,
-                 work: Path, gid: str, deadline: float) -> dict[str, Path]:
-    chosen_ids = [c.transcript_id for c in res.chosen]
-    lines: list[str] = []
-    for tid in chosen_ids:
-        lines.extend(res.models[tid].lines)
-    shifted = shift_gff_lines(dedupe_gff_lines(lines), new_seqid=gid, origin=window.start)
-    gff, fa, raw = work / f"{gid}.gff3", work / f"{gid}.fa", work / f"{gid}.raw.fa"
-    write_gff(gff, shifted)
-    write_fasta(fa, seqid=gid, sequence=sequence)
+class _Timings:
+    """Per-step seconds of one export. ``*_s`` of threaded steps are busy time summed over threads."""
 
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.t: Counter = Counter()
+
+    def add(self, key: str, seconds: float) -> None:
+        with self._lock:
+            self.t[key] += seconds
+
+    def as_dict(self) -> dict[str, float]:
+        return {k: round(v, 2) for k, v in sorted(self.t.items())}
+
+
+@dataclass
+class _Prepared:
+    """One batch after the local and network steps: ready for gffread."""
+    resolved: list          # (ref, gene, Resolved | None, reason, message), in request order
+    parent: dict
+    fetched: dict
+
+
+@dataclass
+class _Job:
+    ref: str
+    gene: Gene
+    res: Resolved
+    window: GenomicWindow
+    sequence: str
+    gid: str
+    buffer_bp: int          # the --w-add this gene gets (clamped to its window)
+
+
+def _effective_buffer(res: Resolved, window: GenomicWindow, req: SeqRequest) -> int:
     buffer_bp = req.buffer_bp
     if buffer_bp and req.action is SequenceAction.transcript:
         tx_start = min(m.start for m in res.models.values())
         tx_end = max(m.end for m in res.models.values())
-        right = window.stop - tx_end
-        buffer_bp = max(0, min(buffer_bp, tx_start - window.start, right))
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise SeqError("sequences_timeout", "sequences request exceeded its deadline", status=504)
-    run_gffread(gff_path=gff, fasta_path=fa, out_path=raw, action=req.action,
-                buffer_bp=buffer_bp, include_exon_coords=req.include_exon_coords,
-                timeout_s=min(float(settings.GFFREAD_TIMEOUT_S), max(1.0, remaining)))
-    got = count_fasta_records(raw)
-    if got != len(chosen_ids):
-        raise GffreadError("gffread_failed", f"gffread returned {got} records, expected "
-                           f"{len(chosen_ids)}")
-    headers = {tid: _defline(res, tid, req.buffer_bp) for tid in chosen_ids}
-    return split_fasta_to_record_files(raw, work / f"{gid}.records", header_for_id=headers)
+        return max(0, min(buffer_bp, tx_start - window.start, window.stop - tx_end))
+    return buffer_bp
+
+
+def _group_jobs(jobs: list[_Job]) -> list[list[_Job]]:
+    """
+    Genes of one annotation with the same buffer share one gffread call (one process start and one
+    GFF/FASTA pair instead of one per gene). A transcript id seen twice starts a new group, so the
+    records of a group can be told apart by id.
+    """
+    groups: list[list[_Job]] = []
+    open_: dict[tuple, tuple[set, list[_Job]]] = {}
+    for job in jobs:
+        key = (job.gene.ord, job.buffer_bp)
+        tids = {c.transcript_id for c in job.res.chosen}
+        cur = open_.get(key)
+        if cur is None or cur[0] & tids:
+            cur = (set(), [])
+            open_[key] = cur
+            groups.append(cur[1])
+        cur[0].update(tids)
+        cur[1].append(job)
+    return groups
+
+
+def _gffread_jobs(jobs: list[_Job], req: SeqRequest, work: Path, deadline: float,
+                  tm: _Timings) -> dict[str, dict[str, tuple[bytes, int]]]:
+    """One gffread call for ``jobs``: {gid: {transcript_id: (record, length)}}."""
+    t0 = time.monotonic()
+    lines: list[str] = []
+    seqs: list[tuple[str, str]] = []
+    headers: dict[str, str] = {}
+    expected = 0
+    for job in jobs:
+        mine: list[str] = []
+        for cand in job.res.chosen:
+            mine.extend(job.res.models[cand.transcript_id].lines)
+            headers[cand.transcript_id] = _defline(job.res, cand.transcript_id, req.buffer_bp)
+            expected += 1
+        lines.extend(shift_gff_lines(dedupe_gff_lines(mine), new_seqid=job.gid,
+                                     origin=job.window.start))
+        seqs.append((job.gid, job.sequence))
+    stem = jobs[0].gid
+    gff, fa, raw = work / f"{stem}.gff3", work / f"{stem}.fa", work / f"{stem}.raw.fa"
+    try:
+        write_gff(gff, lines)
+        write_multi_fasta(fa, seqs)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
+                           status=504)
+        t1 = time.monotonic()
+        run_gffread(gff_path=gff, fasta_path=fa, out_path=raw, action=req.action,
+                    buffer_bp=jobs[0].buffer_bp, include_exon_coords=req.include_exon_coords,
+                    timeout_s=min(float(settings.GFFREAD_TIMEOUT_S), max(1.0, remaining)))
+        t2 = time.monotonic()
+        got = parse_fasta_records(raw, header_for_id=headers)
+        if len(got) != expected:
+            raise GffreadError("gffread_failed",
+                               f"gffread returned {len(got)} records, expected {expected}")
+        out = {job.gid: {c.transcript_id: got[c.transcript_id] for c in job.res.chosen}
+               for job in jobs}
+        tm.add("gffread_s", t2 - t1)
+        tm.add("files_s", (t1 - t0) + (time.monotonic() - t2))
+        return out
+    finally:
+        for p in (gff, fa, raw, Path(str(fa) + ".fai")):
+            p.unlink(missing_ok=True)
+
+
+def _run_group(jobs: list[_Job], req: SeqRequest, work: Path, deadline: float, tm: _Timings
+               ) -> dict[str, "dict | GffreadError"]:
+    """Run a group; if gffread fails on it, retry the genes one by one so only the bad one is lost."""
+    try:
+        return _gffread_jobs(jobs, req, work, deadline, tm)
+    except GffreadError as exc:
+        if len(jobs) == 1 or exc.code == "gffread_unavailable":
+            return {job.gid: exc for job in jobs}
+    out: dict[str, dict | GffreadError] = {}
+    for job in jobs:
+        try:
+            out.update(_gffread_jobs([job], req, work, deadline, tm))
+        except GffreadError as exc:
+            out[job.gid] = exc
+    return out
 
 
 def count_sequences(req: SeqRequest, items: Iterable[Item], limit: int) -> int:
@@ -192,13 +289,25 @@ def _row(*cols) -> str:
 def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                total: int | None = None, progress: Progress | None = None,
                deadline: float | None = None) -> ExportResult:
-    deadline = deadline if deadline is not None else (
-        time.monotonic() + float(settings.SEQUENCES_DEADLINE_S))
+    """
+    Three stages per batch of genes: *prepare* (resolve in the GFFs, fetch NCBI windows), *process*
+    (gffread, a few groups at a time) and *write* (in request order). Prepare of batch k+1 runs in a
+    thread while batch k is processed, so the NCBI wait is hidden behind gffread.
+
+    Memory: two batches of NCBI windows, up to ``SEQUENCES_RESOLVE_WORKERS`` open GFF indexes, and
+    up to ``SEQUENCES_GFFREAD_WORKERS`` gffread children (each capped by ``GFFREAD_MAX_DATA_MB``).
+    """
+    t_start = time.monotonic()
+    deadline = deadline if deadline is not None else (time.monotonic() + float(settings.SEQUENCES_DEADLINE_S))
     out_dir.mkdir(parents=True, exist_ok=True)
-    resolver = GeneResolver(req.action.value, req.rule, req.buffer_bp)
+    n_resolvers = max(1, int(settings.SEQUENCES_RESOLVE_WORKERS))
+    n_gffread = max(1, int(settings.SEQUENCES_GFFREAD_WORKERS))
+    resolvers = [GeneResolver(req.action.value, req.rule, req.buffer_bp, trim_on_evict=False)
+                 for _ in range(n_resolvers)]
     fasta_part, manifest_part = out_dir / "result.fa.part", out_dir / "manifest.tsv.part"
     counts: Counter = Counter()
     reasons: Counter = Counter()
+    tm = _Timings()
     n_genes = n_seq = 0
     gene_counter = 0
     work_root = Path(tempfile.mkdtemp(prefix="seq-", dir=out_dir))
@@ -214,95 +323,157 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                             res.rule if res else "", res.n_candidates if res else 0,
                             reason, 0, message))
 
+    def prepare(batch: list[Item], rpool: ThreadPoolExecutor) -> _Prepared:
+        if time.monotonic() > deadline:
+            raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
+                           status=504)
+        t0 = time.monotonic()
+        slots: list = [None] * len(batch)
+        buckets: list[list[int]] = [[] for _ in resolvers]
+        for i, (ref, gene, reason) in enumerate(batch):
+            if gene is None:
+                slots[i] = (ref, None, None, reason, reason.replace("_", " "))
+            else:
+                # The same annotation always goes to the same resolver, which keeps its index open.
+                buckets[gene.ord % len(resolvers)].append(i)
+
+        def work(k: int) -> None:
+            for i in sorted(buckets[k], key=lambda i: (batch[i][1].ord, i)):
+                ref, gene, _reason = batch[i]
+                res = resolvers[k].resolve(gene)
+                slots[i] = (ref, gene, res, res.reason, res.message)
+
+        active = [k for k in range(len(resolvers)) if buckets[k]]
+        if len(active) <= 1:
+            for k in active:
+                work(k)
+        else:
+            list(rpool.map(work, active))
+        release_memory()
+        t1 = time.monotonic()
+        tm.add("resolve_s", t1 - t0)
+
+        ok = [r for _, _, r, reason, _ in slots if r is not None and not reason]
+        parent, fetched = ({}, {})
+        if ok:
+            parent, fetched = _fetch_windows([r.window for r in ok], deadline)
+        tm.add("fetch_s", time.monotonic() - t1)
+        return _Prepared(slots, parent, fetched)
+
     try:
-        with open(fasta_part, "wb") as fasta, open(manifest_part, "w", encoding="utf-8") as manifest:
+        with open(fasta_part, "wb") as fasta, open(manifest_part, "w", encoding="utf-8") as manifest, \
+                ThreadPoolExecutor(1, thread_name_prefix="seq-prepare") as prefetch, \
+                ThreadPoolExecutor(n_resolvers, thread_name_prefix="seq-resolve") as rpool, \
+                ThreadPoolExecutor(n_gffread, thread_name_prefix="seq-gffread") as gpool:
             manifest.write("\t".join(MANIFEST_COLUMNS) + "\n")
 
-            def flush(batch: list[Item]) -> None:
+            def process(prep: _Prepared) -> None:
                 nonlocal n_seq, gene_counter
-                if time.monotonic() > deadline:
+                t0 = time.monotonic()
+                if t0 > deadline:
                     raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
                                    status=504)
-                # Resolve annotation by annotation (one open GFF index at a time), then put the
-                # results back in request order.
-                slots: list = [None] * len(batch)
-                for i in sorted(range(len(batch)),
-                                key=lambda k: (-1 if batch[k][1] is None else batch[k][1].ord, k)):
-                    ref, gene, reason = batch[i]
-                    if gene is None:
-                        slots[i] = (ref, None, None, reason, reason.replace("_", " "))
-                        continue
-                    res = resolver.resolve(gene)
-                    slots[i] = (ref, gene, res, res.reason, res.message)
-                resolved: list[tuple[str, Gene | None, Resolved | None, str, str]] = slots
-
-                ok = [r for _, _, r, reason, _ in resolved if r is not None and not reason]
                 limit = int(settings.SEQUENCES_MAX_SEQUENCES)
-                if n_seq + sum(len(r.chosen) for r in ok) > limit:
+                if n_seq + sum(len(r.chosen) for _, _, r, reason, _ in prep.resolved
+                               if r is not None and not reason) > limit:
                     raise SeqError("too_many_sequences", f"the request gives more than {limit} "
                                    "sequences; narrow it or choose one transcript per gene",
                                    status=413)
-                parent, fetched = ({}, {})
-                if ok:
-                    parent, fetched = _fetch_windows([r.window for r in ok], deadline)
-
-                for ref, gene, res, reason, message in resolved:
+                plan: list = []                       # a skip tuple or a _Job, in request order
+                jobs: list[_Job] = []
+                for ref, gene, res, reason, message in prep.resolved:
                     if reason or res is None:
-                        skip(manifest, ref, gene, reason, message, res)
+                        plan.append((ref, gene, reason, message, res))
                         continue
-                    cut = _cut(res, parent[res.window], fetched, req.buffer_bp)
+                    cut = _cut(res, prep.parent[res.window], prep.fetched, req.buffer_bp)
                     if isinstance(cut[0], str):
-                        skip(manifest, ref, gene, cut[0], cut[1], res)
+                        plan.append((ref, gene, cut[0], cut[1], res))
                         continue
                     window, sequence = cut
                     gene_counter += 1
-                    try:
-                        records = _run_gffread(res, window, sequence, req, work_root,
-                                               f"g{gene_counter}", deadline)
-                    except GffreadError as exc:
-                        if exc.code == "gffread_unavailable":
-                            raise SeqError(exc.code, str(exc), status=503) from exc
-                        skip(manifest, ref, gene, "gffread_failed", str(exc), res)
+                    job = _Job(ref, gene, res, window, sequence, f"g{gene_counter}",
+                               _effective_buffer(res, window, req))
+                    jobs.append(job)
+                    plan.append(job)
+
+                results: dict[str, dict | GffreadError] = {}
+                groups = _group_jobs(jobs)
+                if len(groups) <= 1:
+                    for g in groups:
+                        results.update(_run_group(g, req, work_root, deadline, tm))
+                else:
+                    for out in gpool.map(lambda g: _run_group(g, req, work_root, deadline, tm),
+                                         groups):
+                        results.update(out)
+
+                t1 = time.monotonic()
+                for entry in plan:
+                    if isinstance(entry, tuple):
+                        ref, gene, reason, message, res = entry
+                        skip(manifest, ref, gene, reason, message, res)
+                        continue
+                    got = results[entry.gid]
+                    if isinstance(got, GffreadError):
+                        if got.code == "gffread_unavailable":
+                            raise SeqError(got.code, str(got), status=503) from got
+                        skip(manifest, entry.ref, entry.gene, "gffread_failed", str(got), entry.res)
                         continue
                     counts["ok"] += 1
-                    for cand in res.chosen:
-                        path = records[cand.transcript_id]
-                        length = 0
-                        with open(path, "rb") as fh:
-                            for line in fh:
-                                fasta.write(line)
-                                if not line.startswith(b">"):
-                                    length += len(line.strip())
+                    for cand in entry.res.chosen:
+                        record, length = got[cand.transcript_id]
+                        fasta.write(record)
                         n_seq += 1
-                        manifest.write(_row(ref, gene.annotation_id, gene.symbol, "ok",
-                                            cand.transcript_id, res.rule, res.n_candidates, "",
-                                            length, ""))
-                    shutil.rmtree(work_root / f"g{gene_counter}.records", ignore_errors=True)
+                        manifest.write(_row(entry.ref, entry.gene.annotation_id, entry.gene.symbol,
+                                            "ok", cand.transcript_id, entry.res.rule,
+                                            entry.res.n_candidates, "", length, ""))
+                tm.add("write_s", time.monotonic() - t1)
+                tm.add("process_s", time.monotonic() - t0)
+
+            pending: tuple | None = None
+
+            def finish() -> None:
+                nonlocal pending, n_genes
+                fut, size = pending
+                pending = None
+                t = time.monotonic()
+                prep = fut.result()
+                tm.add("wait_s", time.monotonic() - t)
+                process(prep)
+                n_genes += size
+                if progress:
+                    progress(n_genes, total, counts)
+
+            def submit(batch: list[Item]) -> None:
+                nonlocal pending
+                fut = prefetch.submit(prepare, batch, rpool)
+                if pending is not None:
+                    finish()
+                pending = (fut, len(batch))
 
             batch: list[Item] = []
             for item in items:
                 batch.append(item)
                 if len(batch) >= int(settings.SEQUENCES_BATCH_GENES):
-                    n_genes += len(batch)
-                    flush(batch)
+                    submit(batch)
                     batch = []
-                    if progress:
-                        progress(n_genes, total, counts)
             if batch:
-                n_genes += len(batch)
-                flush(batch)
-                if progress:
-                    progress(n_genes, total, counts)
+                submit(batch)
+            if pending is not None:
+                finish()
     except BaseException:
         fasta_part.unlink(missing_ok=True)
         manifest_part.unlink(missing_ok=True)
         raise
     finally:
-        resolver.close()
+        for r in resolvers:
+            r.close()
         shutil.rmtree(work_root, ignore_errors=True)
 
     fasta_path, manifest_path = out_dir / "result.fa", out_dir / "manifest.tsv"
     os.replace(fasta_part, fasta_path)
     os.replace(manifest_part, manifest_path)
+    timings = tm.as_dict()
+    timings["total_s"] = round(time.monotonic() - t_start, 2)
+    logger.info("export timings %s", timings)
     return ExportResult(fasta_path, manifest_path, n_seq, n_genes, counts["skipped"],
-                        dict(reasons))
+                        dict(reasons), timings)

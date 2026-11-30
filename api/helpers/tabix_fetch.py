@@ -38,8 +38,10 @@ class FetchError(Exception):
 
 
 class TabixCache:
-    def __init__(self, max_handles: int = 1) -> None:
+    def __init__(self, max_handles: int = 1, trim_on_evict: bool = True) -> None:
         self.max_handles = max(1, int(max_handles))
+        # False: the caller trims once per batch (release_memory) instead of at every eviction.
+        self.trim_on_evict = trim_on_evict
         self._handles: OrderedDict[str, pysam.TabixFile] = OrderedDict()
 
     def __len__(self) -> int:
@@ -61,7 +63,8 @@ class TabixCache:
                 old.close()
             except Exception:                                   # noqa: BLE001
                 pass
-            release_memory()
+            if self.trim_on_evict:
+                release_memory()
         return handle
 
     def fetch(self, files: AnnotationFiles, *, seqid: str, start: int, end: int) -> list[str]:

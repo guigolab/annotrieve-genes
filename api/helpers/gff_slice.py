@@ -406,6 +406,16 @@ def write_fasta(path, *, seqid: str, sequence: str, width: int = 70) -> None:
             fh.write("\n")
 
 
+def write_multi_fasta(path, records: list[tuple[str, str]], width: int = 70) -> None:
+    """One FASTA with several ``(seqid, sequence)`` records."""
+    with open(path, "w", encoding="utf-8") as fh:
+        for seqid, sequence in records:
+            fh.write(f">{seqid}\n")
+            for i in range(0, len(sequence), width):
+                fh.write(sequence[i : i + width])
+                fh.write("\n")
+
+
 def write_gff(path, lines: list[str]) -> None:
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("##gff-version 3\n")
