@@ -21,7 +21,7 @@ from helpers.match import (
     parse_curie_list,
     parse_match,
 )
-from helpers.names import parse_exact_name, parse_name_list
+from helpers.names import parse_exact_name, parse_name_list, parse_prefix_query
 from settings import settings
 from helpers.paths import per_gff_root, shard_genes_path
 from helpers.pagination import (
@@ -528,12 +528,76 @@ def _curie_matches_for_page(
     return out
 
 
+_PREFIX_SQL = (
+    "namespace IN ('symbol', 'alias') AND accession >= ? AND accession < ?"
+)
+
+
+def _prefix_range(stem: str) -> tuple[str, str]:
+    """Bounds of the accessions starting with ``stem`` (a range scan on ``xref_resolve``)."""
+    return stem, stem + "\U0010ffff"
+
+
+def _prefix_page(
+    conn: sqlite3.Connection, stem: str, limit: int, offset: int
+) -> tuple[int, list[int]]:
+    """
+    ``(total, page_ids)``: genes with a symbol/alias starting with ``stem``.
+
+    Counted and paged in SQL (ordered by ``local_id``), so a short stem never builds the whole
+    id set in memory.
+    """
+    lo, hi = _prefix_range(stem)
+    total = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM (SELECT DISTINCT local_id FROM gene_xref WHERE {_PREFIX_SQL})",
+            (lo, hi),
+        ).fetchone()[0]
+    )
+    rows = conn.execute(
+        f"""
+        SELECT DISTINCT local_id FROM gene_xref
+        WHERE {_PREFIX_SQL}
+        ORDER BY local_id ASC
+        LIMIT ? OFFSET ?
+        """,
+        (lo, hi, limit, offset),
+    ).fetchall()
+    return total, [int(r[0]) for r in rows]
+
+
+def _prefix_matches_for_page(
+    conn: sqlite3.Connection, page_ids: list[int], stem: str
+) -> dict[int, list[dict]]:
+    """Map page local_id to the symbol/alias names that start with ``stem``."""
+    out: dict[int, list[dict]] = {lid: [] for lid in page_ids}
+    if not page_ids:
+        return out
+    lo, hi = _prefix_range(stem)
+    placeholders = ",".join("?" for _ in page_ids)
+    rows = conn.execute(
+        f"""
+        SELECT local_id, namespace, accession FROM gene_xref
+        WHERE local_id IN ({placeholders}) AND {_PREFIX_SQL}
+        """,
+        [*page_ids, lo, hi],
+    ).fetchall()
+    for row in rows:
+        out[int(row["local_id"])].append(
+            {"input": stem, "name": str(row["accession"]), "ns": str(row["namespace"])}
+        )
+    for matches in out.values():
+        matches.sort(key=lambda m: (m["ns"], m["name"]))
+    return out
+
+
 def list_annotation_genes(
     conn: sqlite3.Connection,
     annotation_id: str,
     *,
     names: str | Sequence[str] | None = None,
     curies: str | Sequence[str] | None = None,
+    prefix: str | None = None,
     match: str | None = MATCH_ANY,
     limit: int = DEFAULT_LIMIT,
     offset: int = 0,
@@ -546,8 +610,10 @@ def list_annotation_genes(
     Optional ``names``: exact symbol∪alias filter (``match=any`` / ``match=all``).
     Wildcards are rejected (``wildcard_not_supported``).
     Optional ``curies``: exact ``ns:accession`` keys (any shard namespace).
-    ``names`` and ``curies`` are mutually exclusive.
-    When either filter is set, each gene card includes ``matches``.
+    Optional ``prefix``: one stem (no ``*``, at least ``MIN_PREFIX_LEN`` characters); genes with a
+    symbol or alias starting with it. Each ``matches`` entry is a name that starts with the stem.
+    ``names``, ``curies`` and ``prefix`` are mutually exclusive.
+    When any filter is set, each gene card includes ``matches``.
     """
     # annotation_id is path context only; not echoed in the payload.
     _ = annotation_id
@@ -560,6 +626,11 @@ def list_annotation_genes(
             "names and curies cannot be combined",
             code="names_and_curies",
         )
+    if prefix is not None and (names is not None or curies is not None):
+        raise QueryError(
+            "prefix cannot be combined with names or curies",
+            code="invalid_combination",
+        )
 
     empty = page_envelope(
         total=0,
@@ -567,6 +638,27 @@ def list_annotation_genes(
         offset=offset,
         results=[],
     )
+
+    if prefix is not None:
+        stem = parse_prefix_query(prefix)
+        total, page_ids = _prefix_page(conn, stem, limit, offset)
+        if not page_ids:
+            return page_envelope(total=total, limit=limit, offset=offset, results=[])
+        placeholders = ",".join("?" for _ in page_ids)
+        rows = conn.execute(
+            f"""
+            SELECT {_GENE_COLS}
+            FROM gene
+            WHERE local_id IN ({placeholders})
+            ORDER BY local_id ASC
+            """,
+            page_ids,
+        ).fetchall()
+        results = [_gene_card(row, annotation_id) for row in rows]
+        by_lid = _prefix_matches_for_page(conn, page_ids, stem)
+        for card in results:
+            card["matches"] = by_lid.get(int(card["local_id"]), [])
+        return page_envelope(total=total, limit=limit, offset=offset, results=results)
 
     local_ids: set[int] | None = None
     name_terms: list[dict] = []

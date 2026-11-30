@@ -183,6 +183,37 @@ def test_annotation_genes_names_rejects_wildcard(client: TestClient) -> None:
     assert r.json()["detail"]["code"] == "wildcard_not_supported"
 
 
+def test_annotation_genes_prefix(client: TestClient) -> None:
+    r = client.get("/annotations/ann-human/genes", params={"prefix": "TP5"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["total"] == 1
+    gene = body["results"][0]
+    assert gene["local_id"] == 10
+    assert {"input": "tp5", "name": "tp53", "ns": "symbol"} in gene["matches"]
+
+    none = client.get("/annotations/ann-human/genes", params={"prefix": "zzz"})
+    assert none.status_code == 200
+    assert none.json()["total"] == 0
+    assert none.json()["results"] == []
+
+
+def test_annotation_genes_prefix_validation(client: TestClient) -> None:
+    short = client.get("/annotations/ann-human/genes", params={"prefix": "tp"})
+    assert short.status_code == 422
+    assert short.json()["detail"]["code"] == "prefix_too_short"
+
+    star = client.get("/annotations/ann-human/genes", params={"prefix": "tp5*"})
+    assert star.status_code == 422
+    assert star.json()["detail"]["code"] == "invalid_prefix"
+
+    both = client.get(
+        "/annotations/ann-human/genes", params={"prefix": "tp5", "names": "tp53"}
+    )
+    assert both.status_code == 422
+    assert both.json()["detail"]["code"] == "invalid_combination"
+
+
 def test_annotation_genes_names_match_any_all(client: TestClient) -> None:
     any_r = client.get(
         "/annotations/ann-human/genes",

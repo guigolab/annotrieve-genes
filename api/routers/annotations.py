@@ -139,13 +139,20 @@ def get_annotation_genes(
             "Mutually exclusive with names."
         ),
     ),
+    prefix: str | None = Query(
+        None,
+        description=(
+            "One casefolded stem, no `*`, at least 3 characters: genes with a symbol or alias "
+            "starting with it. Mutually exclusive with names and curies."
+        ),
+    ),
     match: str = Query(MATCH_ANY, description=_MATCH_DESC),
     limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
     offset: int = Query(0, ge=0, le=MAX_OFFSET),
     cursor: str | None = Query(
         None, description="`next_cursor` of the previous page; use it instead of `offset`"),
 ):
-    """Paginated gene cards for one annotation (optional names/curies filter)."""
+    """Paginated gene cards for one annotation (optional names/curies/prefix filter)."""
     try:
         offset = resolve_offset(cursor, offset)
     except QueryError as exc:
@@ -158,6 +165,7 @@ def get_annotation_genes(
                 annotation_id,
                 names=names,
                 curies=curies,
+                prefix=prefix,
                 match=match,
                 limit=limit,
                 offset=offset,

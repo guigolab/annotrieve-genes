@@ -798,7 +798,7 @@
   "paths": {
     "/annotations/{annotation_id}/genes": {
       "get": {
-        "description": "Paginated gene cards for one annotation (optional names/curies filter).",
+        "description": "Paginated gene cards for one annotation (optional names/curies/prefix filter).",
         "operationId": "get_annotation_genes_annotations__annotation_id__genes_get",
         "parameters": [
           {
@@ -844,6 +844,24 @@
               ],
               "description": "Comma-separated CURIEs (ns:accession) for exact xref resolve. Mutually exclusive with names.",
               "title": "Curies"
+            }
+          },
+          {
+            "description": "One casefolded stem, no `*`, at least 3 characters: genes with a symbol or alias starting with it. Mutually exclusive with names and curies.",
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "One casefolded stem, no `*`, at least 3 characters: genes with a symbol or alias starting with it. Mutually exclusive with names and curies.",
+              "title": "Prefix"
             }
           },
           {

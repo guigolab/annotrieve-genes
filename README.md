@@ -10,7 +10,7 @@ Typical flow (happy path):
 
 1. **Discover names (optional)** — `GET /names?prefix=…` (prefix suggestions with categories)
 2. **Search by gene names** — `GET|POST /hits?names=…` (symbol∪alias; a trailing `*` makes a prefix term)
-3. **Drill in** — `GET /annotations/{id}/genes?names=…` and `…/xrefs`
+3. **Drill in** — `GET /annotations/{id}/genes?names=…` (or `?prefix=…`, a stem of at least 3 characters matching symbol∪alias) and `…/xrefs`
 4. **Or browse xrefs** — `…/namespaces` → `…/namespaces/{ns}/accessions?q=…` → `…/genes?curies=ns:acc`
 5. **Where the genes are** — `GET|POST /loci` (one row per gene as json, tsv or ndjson); one gene: `GET /genes/{annotation_id}:{local_id}` and its `/xrefs` and `/transcripts`
 6. **Sequences** — `POST /downloads` (queued FASTA), after `POST /transcripts` if you want to choose transcripts
