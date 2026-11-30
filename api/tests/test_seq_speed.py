@@ -11,6 +11,7 @@ import settings as settings_mod
 from helpers import gffread_runner as gr
 from helpers.gffread_runner import GffreadError, parse_fasta_records
 from services.seq_export import _group_jobs
+from tests.test_sequences_api import seq_client  # noqa: F401  (fixture)
 
 
 def test_limited_child_keeps_the_data_limit(monkeypatch):
@@ -101,3 +102,56 @@ def test_unavailable_gffread_is_not_retried(monkeypatch):
     out = se._run_group([SimpleNamespace(gid="g1"), SimpleNamespace(gid="g2")], None, None, 0)
     assert all(isinstance(v, GffreadError) for v in out.values())
 
+
+
+# --- fair queue --------------------------------------------------------------------------------------
+
+def _queue(tmp_path, monkeypatch, jobs, window=3600):
+    """jobs: [(id, owner, seq)] written as queued downloads."""
+    from services import seq_results as sr
+    monkeypatch.setattr(settings_mod.settings, "SEQUENCES_RESULTS_DIR", str(tmp_path))
+    monkeypatch.setattr(settings_mod.settings, "DOWNLOADS_FAIR_WINDOW_S", window)
+    for rid, owner, seq in jobs:
+        sr.write_status(rid, state="queued", owner=owner, seq=seq)
+    return sr
+
+
+A, B = "a" * 16, "b" * 16
+ID1, ID2, ID3, ID4 = ("0" * 19 + str(i) for i in (1, 2, 3, 4))
+
+
+def test_without_usage_the_oldest_goes_first(tmp_path, monkeypatch):
+    sr = _queue(tmp_path, monkeypatch, [(ID1, A, 1), (ID2, B, 2)])
+    assert sr.next_queued() == ID1
+
+
+def test_the_least_served_client_goes_first(tmp_path, monkeypatch):
+    sr = _queue(tmp_path, monkeypatch, [(ID1, A, 1), (ID2, A, 2), (ID3, B, 3)])
+    sr.record_usage(A, 200.0)
+    assert sr.next_queued() == ID3                      # B has used nothing, A used 200 s
+    assert sr.next_queued(exclude={ID3}) == ID1         # then A's oldest
+    assert [sr.queue_position(i) for i in (ID3, ID1, ID2)] == [1, 2, 3]
+
+
+def test_old_usage_stops_counting(tmp_path, monkeypatch):
+    sr = _queue(tmp_path, monkeypatch, [(ID1, A, 1), (ID2, B, 2)], window=1)
+    sr.record_usage(A, 500.0)
+    import time
+    time.sleep(1.1)
+    assert sr.next_queued() == ID1                      # the window passed: back to oldest first
+
+
+def test_window_zero_is_first_come_first_served(tmp_path, monkeypatch):
+    sr = _queue(tmp_path, monkeypatch, [(ID1, A, 1), (ID2, B, 2)], window=0)
+    sr.record_usage(A, 500.0)
+    assert sr.next_queued() == ID1
+
+
+def test_runner_charges_the_client(seq_client):
+    from tests.test_sequences_api import TP53, dl
+    from services import seq_results as sr
+    client, _ = seq_client
+    r = dl(client, TP53)
+    assert r.status_code == 200
+    owner = sr.read_status(r.id)["owner"]
+    assert sr._usage_seconds(owner, __import__("time").time()) > 0

@@ -8,6 +8,14 @@ map $http_x_forwarded_for $real_client_ip {
     default $remote_addr;
 }
 
+# Queueing a download (POST) is limited per client; polling and fetching (GET) are not. An empty key
+# is not counted, so only POST gets a key.
+map $request_method $download_post_key {
+    POST $real_client_ip;
+    default "";
+}
+limit_req_zone $download_post_key zone=xrefs_download_post:10m rate=1r/s;
+
 log_format analytics_json escape=json '{'
     '"time":"$time_iso8601",'
     '"uri":"$request_uri",'
@@ -69,6 +77,7 @@ server {
         access_log /var/log/nginx/api.log analytics_json;
 
         limit_req zone=xrefs_global burst=40 nodelay;
+        limit_req zone=xrefs_download_post burst=5 nodelay;
         limit_req_status 429;
 
         rewrite ^/annotrieve-xrefs/api/v1/?(.*)$ /$1 break;

@@ -187,9 +187,9 @@ def queue_position(result_id: str) -> int | None:
     me = read_status(result_id)
     if not me or me.get("state") != "queued":
         return None
-    ahead = sum(1 for _d, st in entries() if st and st.get("state") == "queued"
-                and st.get("seq", 0) < me.get("seq", 0))
-    return ahead + 1
+    queued = [(_pick_key(st, d.name, _usage_cache()), d.name)
+              for d, st in entries() if st and st.get("state") == "queued"]
+    return sorted(queued).index((_pick_key(me, result_id, _usage_cache()), result_id)) + 1
 
 
 @contextmanager
@@ -277,12 +277,67 @@ def running_ids() -> list[str]:
     return out
 
 
-def oldest_queued(exclude: Collection[str] = ()) -> str | None:
-    """The queued download with the lowest ``seq``, skipping the ids in ``exclude``."""
-    best: tuple[int, str] | None = None
+def next_queued(exclude: Collection[str] = ()) -> str | None:
+    """The queued download to run next, skipping the ids in ``exclude``.
+
+    Fair order: the client that used the least runner time recently goes first; among equals the
+    lowest ``seq`` (oldest). With ``DOWNLOADS_FAIR_WINDOW_S`` = 0 it is plain oldest first.
+    """
+    usage = _usage_cache()
+    best: tuple | None = None
     for d, st in entries():
         if st and st.get("state") == "queued" and d.name not in exclude:
-            key = (int(st.get("seq", 0)), d.name)
+            key = (_pick_key(st, d.name, usage), d.name)
             if best is None or key < best:
                 best = key
     return best[1] if best else None
+
+
+# --- runner time used per client (for the fair queue) ------------------------------------------------
+
+def _usage_file(owner: str) -> Path:
+    d = results_root() / ".usage"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{re.sub(r'[^0-9a-f]', '', owner)[:32] or 'unknown'}.json"
+
+
+def _usage_seconds(owner: str, now: float) -> float:
+    """Runner seconds this client used inside the fair window."""
+    window = float(settings.DOWNLOADS_FAIR_WINDOW_S)
+    if window <= 0 or not owner:
+        return 0.0
+    try:
+        raw = json.loads(_usage_file(owner).read_text())
+    except (OSError, ValueError):
+        return 0.0
+    return sum(float(sec) for t, sec in raw
+               if isinstance(t, (int, float)) and isinstance(sec, (int, float)) and now - t < window)
+
+
+def record_usage(owner: str | None, seconds: float) -> None:
+    """Charge ``seconds`` of runner time to a client; entries outside the window are dropped."""
+    window = float(settings.DOWNLOADS_FAIR_WINDOW_S)
+    if window <= 0 or not owner:
+        return
+    now = time.time()
+    try:
+        raw = json.loads(_usage_file(owner).read_text())
+    except (OSError, ValueError):
+        raw = []
+    kept = [[t, sec] for t, sec in raw
+            if isinstance(t, (int, float)) and isinstance(sec, (int, float)) and now - t < window]
+    kept.append([now, round(float(seconds), 3)])
+    _write_atomic(_usage_file(owner), json.dumps(kept))
+
+
+class _usage_cache(dict):
+    """Usage per owner, read once per queue scan."""
+
+    def of(self, owner: str) -> float:
+        if owner not in self:
+            self[owner] = _usage_seconds(owner, time.time())
+        return self[owner]
+
+
+def _pick_key(st: dict, name: str, usage: "_usage_cache") -> tuple[float, int]:
+    return (usage.of(st.get("owner") or ""), int(st.get("seq", 0)))

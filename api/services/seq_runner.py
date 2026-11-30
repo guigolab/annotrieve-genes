@@ -36,7 +36,8 @@ from services.seq_request import parse_request
 from services.seq_resolve import SeqError
 from services.seq_results import (
     fasta_path,
-    oldest_queued,
+    next_queued,
+    record_usage,
     purge_expired,
     read_status,
     remove,
@@ -109,8 +110,12 @@ def run_download(rid: str, *, interruptible: bool = False) -> None:
     """
     d = result_dir(rid)
     t0 = time.monotonic()
+    owner, charge = None, True            # runner time is charged to the client, unless cancelled
     try:
-        attempts = int((read_status(rid, _raw=True) or {}).get("attempts") or 0)
+        first = read_status(rid, _raw=True) or {}
+        owner = first.get("owner")
+        waited = max(0.0, time.time() - float(first.get("created") or time.time()))
+        attempts = int(first.get("attempts") or 0)
         write_status(rid, state="running", started=time.time(), attempts=attempts + 1)
         body = json.loads((d / "request.json").read_text())
         req = parse_request(body)
@@ -134,13 +139,15 @@ def run_download(rid: str, *, interruptible: bool = False) -> None:
         write_status(rid, state="done", n_sequences=result.n_sequences, n_genes=result.n_genes,
                      n_skipped=result.n_skipped, reasons=result.reasons, size_bytes=size,
                      data_version=data_version, done=result.n_genes, error=None)
-        logger.info("download %s genes=%d seqs=%d skipped=%d bytes=%d wall_s=%.1f", rid,
-                    result.n_genes, result.n_sequences, result.n_skipped, size,
-                    time.monotonic() - t0)
+        logger.info("download %s owner=%s genes=%d seqs=%d skipped=%d bytes=%d wall_s=%.1f "
+                    "waited_s=%.0f", rid, owner, result.n_genes, result.n_sequences,
+                    result.n_skipped, size, time.monotonic() - t0, waited)
     except Cancelled:
+        charge = False
         shutil.rmtree(d, ignore_errors=True)
         logger.info("download %s cancelled", rid)
     except Interrupted:
+        charge = False
         # Not the download's fault: give the attempt back and keep its place in the queue.
         _drop_files(d)
         write_status(rid, state="queued", attempts=attempts, done=0, error=None)
@@ -155,6 +162,12 @@ def run_download(rid: str, *, interruptible: bool = False) -> None:
         _record_failure(rid, {
             "code": "download_failed", "status": 500,
             "message": "the download failed unexpectedly; ask for it again, or narrow the request"})
+    finally:
+        if charge:
+            try:
+                record_usage(owner, time.monotonic() - t0)
+            except Exception:                                       # noqa: BLE001
+                logger.exception("download %s: cannot record its runner time", rid)
 
 
 def _drop_files(d: Path) -> None:
@@ -220,7 +233,7 @@ def _held() -> set[str]:
 
 
 def run_pending_once(*, stoppable: bool = False) -> int:
-    """Take the lock, run every queued download (oldest first). Returns how many were run.
+    """Take the lock, run every queued download (least-served client first). Returns how many were run.
 
     With ``stoppable`` the call is the runner thread's: it ends when :func:`stop_runner` is called,
     and puts the download it is running back in the queue.
@@ -236,7 +249,7 @@ def run_pending_once(*, stoppable: bool = False) -> int:
         try:
             recover_orphans()
             while not (stoppable and _stop.is_set()):
-                rid = oldest_queued(exclude=_held())
+                rid = next_queued(exclude=_held())
                 if rid is None:
                     break
                 try:
