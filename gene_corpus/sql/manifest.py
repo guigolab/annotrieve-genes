@@ -91,6 +91,21 @@ CREATE TABLE IF NOT EXISTS catalogue (
     taxon_lineage TEXT              -- ';'-joined taxids as served by the report
 ) WITHOUT ROWID;
 
+-- The previous report, kept only while a new one is compared with it (then emptied).
+CREATE TABLE IF NOT EXISTS catalogue_prev (
+    annotation_id TEXT PRIMARY KEY,
+    assembly_accession TEXT,
+    assembly_name TEXT,
+    organism_name TEXT,
+    taxid INTEGER,
+    database TEXT,
+    provider TEXT,
+    source_url TEXT,
+    bgzip_path TEXT,
+    release_date TEXT,
+    taxon_lineage TEXT
+);
+
 CREATE TABLE IF NOT EXISTS lineage (
     taxid INTEGER NOT NULL,
     ord INTEGER NOT NULL,

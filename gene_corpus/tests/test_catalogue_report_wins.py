@@ -79,7 +79,23 @@ def test_reports_are_compared(tmp_path):
     second = load_catalogue(conn, [HEADER, row("a"), row("b", rel="2025-02-02"), row("d")])
     assert (second.added, second.removed, second.changed) == (1, 1, 1)
     assert second.added_ids == ["d"] and second.removed_ids == ["c"]
-    assert not conn.execute("SELECT name FROM sqlite_temp_master WHERE name='catalogue_prev'").fetchone()
+    assert conn.execute("SELECT COUNT(*) FROM catalogue_prev").fetchone()[0] == 0   # emptied after use
+    assert not conn.execute("SELECT name FROM sqlite_temp_master").fetchone()          # no temp table
+
+
+def test_new_queries_need_no_sort_and_no_temp_index(tmp_path):
+    """Temp b-trees and automatic indexes spill to SQLite's temp dir: none in these queries."""
+    conn = manifest_with(tmp_path)
+    load_catalogue(conn, [HEADER, row("a")])
+    plans = []
+    for sql in ("SELECT taxid, ord FROM lineage ORDER BY taxid, ord",
+                "SELECT COUNT(*) FROM catalogue c WHERE NOT EXISTS (SELECT 1 FROM catalogue_prev p "
+                "WHERE p.annotation_id = c.annotation_id)",
+                "SELECT COUNT(*) FROM catalogue_prev p WHERE NOT EXISTS (SELECT 1 FROM catalogue c "
+                "WHERE c.annotation_id = p.annotation_id)",
+                "SELECT COUNT(*) FROM catalogue c JOIN catalogue_prev p USING (annotation_id)"):
+        plans += [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+    assert not [p for p in plans if "TEMP B-TREE" in p or "AUTOMATIC" in p or p == "SCAN p"], plans
 
 
 def test_old_manifest_gets_the_missing_sync_columns(tmp_path):

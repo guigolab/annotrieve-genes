@@ -90,6 +90,7 @@ def test_first_sync_harvests_new_ids_and_publishes_all_three_files(env):
     rep, fake = run_sync(env, ["a0", "a1", "a2", "c1"])
     assert rep["outcome"] == "published", rep
     assert fake.harvested == [["a2"]]                      # community id c1 is never harvested
+    assert rep["sidecars"]["requested"] == 3               # a0, a1 had no manifest row yet; a2 new
     assert current(work) == f"v{rep['data_version']}"
     assert served_ids(work) == {"a0", "a1", "a2"}
     for f in ("presence.sqlite", "loci.sqlite", "loci_ref.sqlite"):
@@ -107,7 +108,8 @@ def test_unchanged_week_builds_nothing(env):
     again, fake = run_sync(env, ["a0", "a1"])
     assert again["outcome"] == "unchanged"
     assert again["data_version"] == first["data_version"] == current(work)[1:]
-    assert fake.calls == ["sidecars"]                       # no harvest, no build
+    assert fake.calls == []                                 # no harvest, no sidecars, no build
+    assert again["sidecars"] == {"requested": 0}
 
 
 def test_metadata_change_alone_publishes_a_new_version(env):
@@ -211,3 +213,71 @@ def test_relative_paths_reach_the_child_processes(env, monkeypatch):
         assert Path(a[a.index("--work-dir") + 1]).is_absolute()
     gff = manifest(work).execute("SELECT gff_path FROM annotation WHERE annotation_id='a0'").fetchone()[0]
     assert gff == str(tmp / "files") + "/10090/GCF_9/x.gff.gz"
+
+
+def test_only_new_shards_get_sidecars(env):
+    work, _ = env
+    run_sync(env, ["a0", "a1"])
+    seen = []
+
+    def run(module, args):
+        if args[0] == "sidecars":
+            seen.append(Path(args[args.index("--ids") + 1]).read_text().split())
+        return Fake(work)(module, args)
+
+    rep = run_sync(env, ["a0", "a1", "a2"], run)[0]
+    assert rep["outcome"] == "published" and seen == [["a2"]]
+
+
+def test_a_lost_shard_or_sidecar_is_rebuilt(env):
+    work, _ = env
+    run_sync(env, ["a0", "a1"])
+    import shutil
+    shutil.rmtree(work / "per_gff" / "a1")                       # indexed, shard gone
+    (work / "per_gff" / "a0" / "sidecar.tsv.gz").unlink()        # indexed, sidecar gone
+    rep, fake = run_sync(env, ["a0", "a1"])
+    assert fake.harvested == [["a1"]] and rep["sidecars"]["requested"] == 2
+    assert rep["outcome"] in ("published", "unchanged") and served_ids(work) == {"a0", "a1"}
+
+
+def test_any_exception_fails_cleanly(env):
+    work, _ = env
+    first, _ = run_sync(env, ["a0", "a1"])
+
+    def run(module, args):
+        if args[0] == "loci":
+            (work / "serve" / ".loci.building.sqlite").write_text("half")
+            raise RuntimeError("boom")
+        return Fake(work)(module, args)
+
+    failed, _ = run_sync(env, ["a0"], run)
+    assert failed["outcome"] == "failed" and failed["error"] == "RuntimeError: boom"
+    assert current(work) == f"v{first['data_version']}"
+    assert not (work / "serve" / f"v{failed['data_version']}").exists()
+    assert not (work / "serve" / ".loci.building.sqlite").exists()
+
+
+def test_sigterm_is_a_failure(env):
+    work, _ = env
+
+    def run(module, args):
+        sync_mod._on_signal(15, None)
+
+    rep, _ = run_sync(env, ["a0", "a1"], run)
+    assert rep["outcome"] == "failed" and "SIGTERM" in rep["error"]
+
+
+def test_every_step_gets_the_nfs_scratch_dir(env):
+    import os
+    work, _ = env
+    seen = []
+
+    def run(module, args):
+        seen.append((os.environ.get("TMPDIR"), os.environ.get("SQLITE_TMPDIR")))
+        return Fake(work)(module, args)
+
+    run_sync(env, ["a0", "a1", "a2"], run)
+    scratch = str((work / "serve" / "tmp").resolve())
+    assert seen and set(seen) == {(scratch, scratch)}
+    conn = sqlite3.connect(":memory:")
+    assert conn.execute("PRAGMA temp_store_directory").fetchone()[0] == scratch

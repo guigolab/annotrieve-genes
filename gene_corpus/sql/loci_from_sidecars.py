@@ -428,14 +428,16 @@ def build_ref_index(loci_file: Path, out_file: Path, *, tmp_dir: Path, verify_sa
     so the published ``loci.sqlite`` is never modified.
 
     The rows come from a sorted ``GROUP BY``, so inserts are sequential. SQLite's sort spills to
-    ``tmp_dir`` (set through SQLITE_TMPDIR; NFS work area, never local disk) and the page cache is
-    capped at 64 MiB.
+    ``tmp_dir`` (NFS work area, never local disk: ``use_scratch_dir``, since setting
+    SQLITE_TMPDIR inside a running process is ignored by SQLite) and the page cache is capped at
+    64 MiB.
     """
     from urllib.parse import quote
 
     t0 = time.time()
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    os.environ["SQLITE_TMPDIR"] = str(tmp_dir)
+    from gene_corpus.scratch import use_scratch_dir
+
+    use_scratch_dir(tmp_dir)
     out_file.unlink(missing_ok=True)
     out = sqlite3.connect(f"file:{quote(str(out_file))}?mode=rwc", uri=True)
     try:

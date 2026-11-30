@@ -166,7 +166,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from gene_corpus.scratch import default_scratch, use_scratch_dir
+
     args = build_parser().parse_args(argv)
+    # The report download and SQLite's index sorts of big shards: NFS work area, not local disk.
+    use_scratch_dir(default_scratch(args.work_dir))
 
     if args.gff_mode == "local" and args.files_root is None:
         print("--files-root is required for --gff-mode local", file=sys.stderr)

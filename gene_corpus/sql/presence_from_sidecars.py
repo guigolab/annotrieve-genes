@@ -121,14 +121,17 @@ def _name_groups(runs: list[Path]) -> Iterator[tuple[str, list[int], list[int]]]
 
 def input_fingerprint(manifest: sqlite3.Connection, rows: list[tuple], *,
                       name_prefix: str | None = None, limit_annotations: int | None = None) -> str:
-    """The ``data_version`` of a build of ``rows`` (see the module doc). Streams the lineage."""
+    """
+    The ``data_version`` of a build of ``rows`` (see the module doc). The lineage is read in
+    its primary-key order (taxid, ord): deterministic and without a sort (no temp file).
+    """
     sha = hashlib.sha256()
     for r in rows:
         sha.update(("\x1f".join("" if v is None else str(v) for v in r) + "\n").encode())
     wanted = {r[0] for r in rows}
-    for ord_, taxid in manifest.execute("SELECT ord, taxid FROM lineage ORDER BY ord, taxid"):
+    for taxid, ord_ in manifest.execute("SELECT taxid, ord FROM lineage ORDER BY taxid, ord"):
         if ord_ in wanted:
-            sha.update(f"L{ord_}:{taxid};".encode())
+            sha.update(f"L{taxid}:{ord_};".encode())
     prefix = name_prefix.casefold() if name_prefix else None
     sha.update(f"prefix:{prefix}:limit:{limit_annotations}".encode())
     # The schema is part of the version: the same data in a new shape is a new version.

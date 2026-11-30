@@ -468,7 +468,11 @@ def _cmd_build(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from gene_corpus.scratch import default_scratch, use_scratch_dir
+
     args = build_parser().parse_args(argv)
+    # Every temporary file (SQLite sorts and temp tables, Python tempfile) on the NFS work area.
+    use_scratch_dir(getattr(args, "tmp_dir", None) or default_scratch(args.work_dir))
     return {"catalogue": _cmd_catalogue, "sidecars": _cmd_sidecars, "status": _cmd_status,
             "build": _cmd_build, "missing": _cmd_missing,
             "loci": _cmd_loci, "loci-ref": _cmd_loci_ref, "publish": _cmd_publish}[

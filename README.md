@@ -334,8 +334,8 @@ PYTHONPATH=. python3 -m gene_corpus.sync --work-dir /data/annotrieve/gene_corpus
 One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`; a second run exits 75):
 
 1. **catalogue**: fetch the annotation report (kept as `serve/sync/report.tsv`) and load it. The report wins for metadata. Added, removed and changed annotations are counted against last week's report.
-2. **harvest**: only new annotations, meaning catalogue ids from Ensembl, GenBank or RefSeq that have no shard on disk. A failure is logged, the run continues, and the id is tried again next week.
-3. **sidecars**: incremental over all shards.
+2. **harvest**: catalogue annotations from Ensembl, GenBank or RefSeq whose shard file is missing. That covers new ones, ones that come back, and lost shards. A failure is logged, the run continues, and the id is tried again next week.
+3. **sidecars**: only the shards that need one, meaning those harvested in this run, those registered but not indexed (pending or failed, retried), and indexed ones whose sidecar file is missing. Shards never change after harvest, so the others are not re-read. After a manual `harvest --force`, run `sidecars` by hand.
 4. **absence**: per annotation, count the syncs in a row that did not find it in the catalogue.
 5. **predict**: compute the `data_version` of the inputs. If it equals the published one, the outcome is `unchanged` and nothing is built.
 6. **stage**: `build --no-publish`, `loci` and `loci-ref` into `serve/v<data_version>/`.
@@ -346,9 +346,13 @@ One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`;
 
 An annotation that leaves the catalogue is out of the index at the next publish. Only its files wait the 4 weeks.
 
-A failed step leaves `current` as it was, deletes the staged directory and exits 1. Each run writes `serve/sync/<UTC time>.json` (the last 26 are kept) and `serve/sync_status.json`, which `/health` shows as `sync`.
+Any failure (an error, a stop or timeout from systemd, Ctrl-C) leaves `current` as it was, deletes the staged directory and any half-written build files, and exits 1. Each run writes `serve/sync/<UTC time>.json` (the last 26 are kept) and `serve/sync_status.json`, which `/health` shows as `sync`.
 
-The heavy steps run as child processes, each within the memory budget, and the systemd unit caps the whole run at 2 GB. The first sync after an upgrade always publishes a new version, because `data_version` is computed differently.
+The heavy steps run as child processes, one at a time, each within the memory budget. The largest peaks seen in production are `loci` at about 660 MB, harvest at about 550 MB and `loci-ref` at about 160 MB. The systemd unit caps the whole run at 2 GB.
+
+Temporary files never go to the host's small local disk. Every `serve_build` and `harvest` command, and the sync with all its steps, sends SQLite's temporary files (sort spills, temp tables) and Python's to `<work-dir>/serve/tmp` on the NFS work area (`gene_corpus/scratch.py`). SQLite reads `SQLITE_TMPDIR` only when it starts, so the commands also set its `temp_store_directory`. Only the empty lock file is local, because flock is unreliable on NFS.
+
+While a new version is being built, three version directories exist at once: the rollback one, the live one and the new one, about 7 GB each in production. After the publish, two remain. The first sync after an upgrade always publishes a new version, because `data_version` is computed differently.
 
 Install on the host (unit files in `deploy/systemd/`):
 

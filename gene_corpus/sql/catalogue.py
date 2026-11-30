@@ -141,8 +141,10 @@ def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str], *,
 
 def _load(conn, reader, index, col) -> CatalogueStats:
     stats = CatalogueStats()
-    conn.execute("DROP TABLE IF EXISTS temp.catalogue_prev")
-    conn.execute("CREATE TEMP TABLE catalogue_prev AS SELECT * FROM catalogue")
+    # The previous report goes to an indexed table of the manifest (NFS), in this transaction:
+    # no SQLite temp table, which would spill to the host's local disk.
+    conn.execute("DELETE FROM catalogue_prev")
+    conn.execute("INSERT INTO catalogue_prev SELECT * FROM catalogue")
     conn.execute("DELETE FROM catalogue")
     batch: list[tuple] = []
     seen: set[str] = set()
@@ -176,7 +178,7 @@ def _load(conn, reader, index, col) -> CatalogueStats:
         raise CatalogueError("report has a header but no rows")
 
     _diff(conn, stats)
-    conn.execute("DROP TABLE temp.catalogue_prev")
+    conn.execute("DELETE FROM catalogue_prev")
     _set_meta(conn, META_LOADED_AT, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     _set_meta(conn, META_ROWS, str(stats.rows - stats.duplicate_ids - stats.skipped_blank_id))
     apply_catalogue(conn, stats)
@@ -185,10 +187,10 @@ def _load(conn, reader, index, col) -> CatalogueStats:
 
 
 def _diff(conn: sqlite3.Connection, stats: CatalogueStats) -> None:
-    """Compare the new ``catalogue`` with ``temp.catalogue_prev`` (counts, a few ids)."""
+    """Compare the new ``catalogue`` with ``catalogue_prev`` (counts, a few ids); key lookups only."""
     new_only = ("FROM catalogue c WHERE NOT EXISTS "
-                "(SELECT 1 FROM temp.catalogue_prev p WHERE p.annotation_id = c.annotation_id)")
-    old_only = ("FROM temp.catalogue_prev p WHERE NOT EXISTS "
+                "(SELECT 1 FROM catalogue_prev p WHERE p.annotation_id = c.annotation_id)")
+    old_only = ("FROM catalogue_prev p WHERE NOT EXISTS "
                 "(SELECT 1 FROM catalogue c WHERE c.annotation_id = p.annotation_id)")
     stats.added = conn.execute(f"SELECT COUNT(*) {new_only}").fetchone()[0]
     stats.removed = conn.execute(f"SELECT COUNT(*) {old_only}").fetchone()[0]
@@ -198,7 +200,7 @@ def _diff(conn: sqlite3.Connection, stats: CatalogueStats) -> None:
         f"SELECT p.annotation_id {old_only} ORDER BY p.annotation_id LIMIT {_SAMPLE}")]
     differs = " OR ".join(f"c.{k} IS NOT p.{k}" for k in _COMPARED)
     stats.changed = conn.execute(
-        f"SELECT COUNT(*) FROM catalogue c JOIN temp.catalogue_prev p USING (annotation_id) "
+        f"SELECT COUNT(*) FROM catalogue c JOIN catalogue_prev p USING (annotation_id) "
         f"WHERE {differs}").fetchone()[0]
 
 

@@ -11,10 +11,14 @@ updates Sunday 03:00). Steps, each logged to stderr:
 1. catalogue  Fetch Annotrieve's report (kept as ``serve/sync/report.tsv``) and load it: the
               report wins for taxid, organism, assembly, release date, lineage and GFF path.
               Added / removed / changed are counted against last week's report.
-2. harvest    New annotations only: catalogue ids of an indexed source (Ensembl, GenBank,
-              RefSeq) with no shard on disk. Failures are logged and retried next week.
-3. sidecars   Incremental over all shards (only new or changed shards are rewritten); it
-              re-applies the catalogue at the end.
+2. harvest    Catalogue annotations of an indexed source (Ensembl, GenBank, RefSeq) whose
+              shard file is missing: new ones, ones removed earlier and come back, and any
+              whose shard was lost. Failures are logged and retried next week.
+3. sidecars   Only the shards that need one: harvested in this run, registered but not
+              ``indexed`` (pending or failed: retried), or ``indexed`` without a sidecar file.
+              Shards never change after harvest (the id is the md5 of the GFF), so the others
+              are not re-read. A manual ``harvest --force`` needs a manual ``sidecars`` run.
+              The catalogue is re-applied at the end.
 4. absence    ``missing_syncs`` + 1 for every annotation not in the catalogue, 0 for the others.
 5. predict    The ``data_version`` of the inputs. Equal to the published one: nothing to build
               (outcome ``unchanged``; missing loci files of the current version are built).
@@ -27,7 +31,12 @@ updates Sunday 03:00). Steps, each logged to stderr:
 Annotations that left the catalogue are out of the index at once (the build only takes
 ``in_catalogue`` rows); only their files wait the grace period.
 
-A failed step leaves ``current`` untouched, deletes the staged directory and exits 1. Each
+Temporary files of this process and of every step go to ``<work-dir>/serve/tmp`` on the NFS
+work area, never to the host's local ``/tmp`` or ``/var/tmp`` (``gene_corpus.scratch``); only
+the empty lock file is local (flock is unreliable on NFS).
+
+Any failure (an error, SIGTERM from systemd, Ctrl-C) leaves ``current`` untouched, deletes the
+staged directory and half-written build files and exits 1. Each
 run writes ``serve/sync/<UTC time>.json`` and ``serve/sync_status.json`` (the latest
 outcome, shown by the API's ``/health``). One run at a time: an exclusive lock on
 ``--lock-file``. The heavy steps run as child processes, each within the memory budget of
@@ -41,6 +50,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -49,6 +59,7 @@ import traceback
 from collections.abc import Callable
 from pathlib import Path
 
+from gene_corpus.scratch import default_scratch, use_scratch_dir
 from gene_corpus.sql.catalogue import (
     DEFAULT_API_BASE,
     CatalogueError,
@@ -56,11 +67,18 @@ from gene_corpus.sql.catalogue import (
     load_catalogue,
     report_url,
 )
-from gene_corpus.sql.manifest import STATUS_REMOVED, classify_source, open_manifest
+from gene_corpus.sql.manifest import (
+    STATUS_INDEXED,
+    STATUS_REMOVED,
+    STATUS_SKIPPED_COMMUNITY,
+    classify_source,
+    open_manifest,
+)
 from gene_corpus.sql.per_gff import shard_dir, shard_sqlite_path
 from gene_corpus.sql.presence_from_sidecars import predict_data_version
 from gene_corpus.sql.publish import check_version_dir
 from gene_corpus.sql.serve_presence import BuildError, current_version_dir, switch_current
+from gene_corpus.sql.sidecar import sidecar_path_for
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STATUS_FILE = "sync_status.json"
@@ -69,6 +87,14 @@ VERSION_DIR_RE = re.compile(r"^v[0-9a-f]{16}$")
 
 class SyncError(Exception):
     """A step failed; ``current`` was left as it was."""
+
+
+class Interrupted(Exception):
+    """SIGTERM (systemd stop or timeout) or Ctrl-C: handled like a failed step."""
+
+
+def _on_signal(signum, _frame):
+    raise Interrupted(f"stopped by signal {signal.Signals(signum).name}")
 
 
 def _log(msg: str) -> None:
@@ -113,17 +139,35 @@ def load_report(conn: sqlite3.Connection, report: Path, files_root: str) -> dict
             "database_mismatch": st.database_mismatch}
 
 
-def ids_to_harvest(conn: sqlite3.Connection, per_gff: Path) -> list[str]:
-    """Catalogue ids of an indexed source that have no shard on disk (new, or removed before)."""
-    out = []
-    for aid, database in conn.execute(
-            "SELECT c.annotation_id, c.database FROM catalogue c "
-            "LEFT JOIN annotation a USING (annotation_id) "
-            "WHERE a.annotation_id IS NULL OR a.status = ? ORDER BY c.annotation_id",
-            (STATUS_REMOVED,)):
-        if classify_source(database) is None and not shard_sqlite_path(per_gff, aid).is_file():
-            out.append(aid)
-    return out
+def plan_shards(conn: sqlite3.Connection, per_gff: Path) -> tuple[list[str], list[str]]:
+    """
+    For every catalogue annotation of an indexed source: ``(to_harvest, to_sidecar)``.
+    ``to_harvest``: its shard file is missing. ``to_sidecar``: it has a shard but no manifest
+    row, a row that is not ``indexed``, or an ``indexed`` row without a sidecar file. One or
+    two ``stat`` calls per annotation; the lists hold ids only.
+    """
+    to_harvest: list[str] = []
+    to_sidecar: list[str] = []
+    for aid, database, status in conn.execute(
+            "SELECT c.annotation_id, c.database, a.status FROM catalogue c "
+            "LEFT JOIN annotation a USING (annotation_id) ORDER BY c.annotation_id"):
+        if classify_source(database) is not None or status == STATUS_SKIPPED_COMMUNITY:
+            continue
+        shard = shard_sqlite_path(per_gff, aid)
+        if not shard.is_file():
+            to_harvest.append(aid)
+        elif status != STATUS_INDEXED or not sidecar_path_for(shard).is_file():
+            to_sidecar.append(aid)
+    return to_harvest, to_sidecar
+
+
+def remove_building_files(out_dir: Path) -> list[str]:
+    """Half-written outputs of a stopped build step (``serve/.<name>.building.sqlite``)."""
+    gone = []
+    for p in out_dir.glob(".*.building.sqlite"):
+        p.unlink(missing_ok=True)
+        gone.append(p.name)
+    return gone
 
 
 def record_absence(conn: sqlite3.Connection, today: str) -> int:
@@ -192,6 +236,8 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         args.report_file = args.report_file.resolve()
     per_gff = work / "per_gff"
     out_dir = work / "serve"
+    # Before any SQLite or temp-file use; child steps inherit TMPDIR / SQLITE_TMPDIR.
+    use_scratch_dir(default_scratch(work))
     sync_dir = out_dir / "sync"
     sync_dir.mkdir(parents=True, exist_ok=True)
     manifest = out_dir / "manifest.sqlite"
@@ -219,7 +265,7 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
 
             # 2. harvest
             step("harvest")
-            new_ids = ids_to_harvest(conn, per_gff)
+            new_ids, to_sidecar = plan_shards(conn, per_gff)
         finally:
             conn.close()
         h: dict = {"requested": len(new_ids)}
@@ -239,10 +285,18 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
 
         # 3. sidecars (re-applies the catalogue)
         step("sidecars")
-        code = run("gene_corpus.serve_build", ["sidecars", *w, "--workers", str(args.sidecar_workers)])
-        report["sidecars"] = {"exit_code": code}
-        if code not in (0, 1):            # 1 = some shards failed: they stay out of the index
-            raise SyncError(f"sidecars exited {code}")
+        harvested = [i for i in new_ids if shard_sqlite_path(per_gff, i).is_file()]
+        sidecar_ids = sorted(set(to_sidecar) | set(harvested))
+        report["sidecars"] = {"requested": len(sidecar_ids)}
+        if sidecar_ids:
+            ids_file = sync_dir / "sidecar_ids.txt"
+            ids_file.write_text("".join(f"{shard_dir(per_gff, i).name}\n" for i in sidecar_ids),
+                                encoding="utf-8")
+            code = run("gene_corpus.serve_build", ["sidecars", *w, "--ids", str(ids_file),
+                                                   "--workers", str(args.sidecar_workers)])
+            report["sidecars"]["exit_code"] = code
+            if code not in (0, 1):        # 1 = some shards failed: they stay out of the index
+                raise SyncError(f"sidecars exited {code}")
 
         # 4. absence
         step("absence")
@@ -307,16 +361,22 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
             prune_versions(out_dir, {f"v{dv}"} | ({live.name} if live else set()))
             if report["outcome"] == "published" else [])
         _log(f"cleanup: {len(report['removed_shards'])} shards, versions {report['removed_versions'] or 'none'}")
-    except (SyncError, CatalogueError, BuildError, OSError, sqlite3.Error) as exc:
+    except (Exception, KeyboardInterrupt) as exc:   # any failure: report it, clean up, exit 1
         report["outcome"] = "failed"
         report["failed_step"] = step_name
         report["error"] = f"{type(exc).__name__}: {exc}"
         _log(f"FAILED at {step_name}: {exc}")
-        if not isinstance(exc, (SyncError, CatalogueError)):
+        if not isinstance(exc, (SyncError, CatalogueError, Interrupted, KeyboardInterrupt)):
             traceback.print_exc()
-        if staged is not None and staged.is_dir() and current_version_dir(out_dir) != staged.resolve():
-            shutil.rmtree(staged, ignore_errors=True)
-            _log(f"removed the staged {staged.name}; current unchanged")
+        try:
+            if staged is not None and staged.is_dir() and current_version_dir(out_dir) != staged.resolve():
+                shutil.rmtree(staged, ignore_errors=True)
+                _log(f"removed the staged {staged.name}; current unchanged")
+            gone = remove_building_files(out_dir)
+            if gone:
+                _log(f"removed half-written {', '.join(gone)}")
+        except OSError as cleanup_exc:
+            _log(f"cleanup after the failure did not finish: {cleanup_exc}")
     finally:
         report["finished_at"] = _utc()
         for name, s in report["steps"].items():
@@ -366,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
         except BlockingIOError:
             print(f"another sync holds {args.lock_file}", file=sys.stderr)
             return 75
+        signal.signal(signal.SIGTERM, _on_signal)
         report = sync(args)
     return 0 if report["outcome"] in ("published", "unchanged") else 1
 
