@@ -119,7 +119,7 @@ class DownloadBody(BaseModel):
 
     model_config = ConfigDict(extra="forbid")     # a typo'd field is an error, not silently ignored
 
-    action: str | None = Field(None, description="cds | transcript | protein")
+    action: str | None = Field(None, description="cds | transcript | protein | genomic")
     query: dict[str, Any] | None = Field(
         None, description="names, include_taxids, exclude_taxids, alias, annotation_ids, "
                           "case_sensitive (same meaning as /loci)")
@@ -225,7 +225,7 @@ def get_download_quota(request: Request):
 def create_download(body: DownloadBody, request: Request,
                     dry_run: bool = Query(False, description="only count and estimate; nothing is "
                                                              "queued and no quota is used")):
-    """Queue a CDS, transcript or protein FASTA for the genes of a query or an explicit list.
+    """Queue a CDS, transcript, protein or genomic (whole span with introns) FASTA for the genes of a query or an explicit list.
 
     All downloads wait in one queue (one runs at a time, because of the NCBI request budget). The
     answer is `202` with the status; poll `GET /downloads/{id}` and fetch `/fasta` when `state`
@@ -355,7 +355,7 @@ def list_transcripts(body: DownloadBody):
             summary="Transcripts of one gene", responses={404: _ERR, 422: _ERR, 503: _ERR})
 def get_gene_transcripts(
     locus_ref: str,
-    action: str = Query("cds", description="cds | transcript | protein: decides which transcripts "
+    action: str = Query("cds", description="cds | transcript | protein | genomic: decides which transcripts "
                                            "are eligible (`cds`/`protein` need a CDS)"),
     transcript: str | None = Query(None, description="selection preset (default `longest`)"),
 ):

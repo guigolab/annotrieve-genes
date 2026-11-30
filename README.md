@@ -257,7 +257,7 @@ Ask for up to **1,000** CDS, transcript or protein sequences. The work runs in *
 | --- | --- |
 | `query` | same fields as `/loci` |
 | `loci` | `locus_ref` strings (`annotation_id:local_id`), or objects with a pinned `transcript_id` (skips the rule) |
-| `action` | `cds`, `transcript` or `protein` (required) |
+| `action` | `cds`, `transcript`, `protein` or `genomic` (the whole transcript span, introns included, as `gffread -u`; required). `buffer_bp` (flank) works with `transcript` and `genomic`; `include_exon_coords` does not apply to `genomic` |
 | `transcript` | preset (`longest` default, `longest_spliced`, `longest_cds`, `shortest_cds`, `most_exons`, `fewest_exons`, `all`) or a rule `{"rank_by": ["coding:desc", "cds_len:desc"], "require": ["coding", "tag:basic", "biotype:protein_coding"], "keep": 1}`. Rank keys: `coding`, `cds_len`, `spliced_len`, `span`, `n_exons`, `utr_len`, each `:asc` or `:desc`. Ties go to the lowest transcript id, so a request is reproducible. |
 | `buffer_bp` | extra flank, only with `action=transcript` |
 | `include_exon_coords` | bool |

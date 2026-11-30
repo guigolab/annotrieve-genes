@@ -155,3 +155,41 @@ def test_runner_charges_the_client(seq_client):
     assert r.status_code == 200
     owner = sr.read_status(r.id)["owner"]
     assert sr._usage_seconds(owner, __import__("time").time()) > 0
+
+
+# --- genomic action (gffread -u) ---------------------------------------------------------------------
+
+def test_genomic_runs_gffread_u_with_flank_and_without_exon_coords(monkeypatch, tmp_path):
+    seen = {}
+
+    class Done:
+        returncode, stderr, stdout = 0, "", ""
+
+    def fake_run(cmd, **_kw):
+        seen["cmd"] = cmd
+        (tmp_path / "out.fa").write_text(">t1\nACGT\n")
+        return Done()
+
+    monkeypatch.setattr(gr, "gffread_bin", lambda: "gffread")
+    monkeypatch.setattr(gr.subprocess, "run", fake_run)
+    gr.run_gffread(gff_path=tmp_path / "a.gff3", fasta_path=tmp_path / "g.fa", out_path=tmp_path / "out.fa",
+                   action=gr.SequenceAction.genomic, buffer_bp=200, include_exon_coords=True)
+    cmd = seen["cmd"]
+    tail = cmd[cmd.index("gffread"):]
+    assert "-u" in tail and "--w-add" in tail and tail[tail.index("--w-add") + 1] == "200"
+    assert "-W" not in tail and "-x" not in tail and "-w" not in tail
+
+
+def test_flank_is_refused_for_cds_but_allowed_for_genomic(tmp_path):
+    with pytest.raises(GffreadError):
+        gr.run_gffread(gff_path=tmp_path / "a", fasta_path=tmp_path / "g", out_path=tmp_path / "o",
+                       action=gr.SequenceAction.cds, buffer_bp=5)
+
+
+def test_a_genomic_download_with_flank_is_accepted(seq_client):
+    from tests.test_sequences_api import TP53, dl, estimate
+    client, _ = seq_client
+    body = {**TP53, "action": "genomic", "buffer_bp": 50}
+    assert estimate(client, body).status_code == 200
+    r = dl(client, body)
+    assert r.status_code == 200 and "buffer=50" in r.text

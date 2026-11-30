@@ -15,6 +15,7 @@ class SequenceAction(str, Enum):
     cds = "cds"
     transcript = "transcript"
     protein = "protein"
+    genomic = "genomic"          # the whole transcript span, introns included (gffread -u)
 
 
 class GffreadError(Exception):
@@ -28,7 +29,11 @@ _ACTION_FLAG = {
     SequenceAction.cds: "-x",
     SequenceAction.transcript: "-w",
     SequenceAction.protein: "-y",
+    SequenceAction.genomic: "-u",
 }
+
+# --w-add widens the -w and -u sequences.
+FLANK_ACTIONS = (SequenceAction.transcript, SequenceAction.genomic)
 
 
 def limit_child() -> None:
@@ -93,7 +98,7 @@ def run_gffread(
     """
     Invoke gffread with an argument list (no shell).
 
-    ``buffer_bp`` maps to ``--w-add`` and is only valid for ``transcript``.
+    ``buffer_bp`` maps to ``--w-add`` and is only valid for ``transcript`` and ``genomic``.
     """
     binary = gffread_bin()
     flag = _ACTION_FLAG[action]
@@ -105,13 +110,13 @@ def run_gffread(
         flag,
         str(out_path),
     ]
-    if include_exon_coords:
+    if include_exon_coords and action is not SequenceAction.genomic:      # -W is for -w, -x and -y
         cmd.append("-W")
     if buffer_bp:
-        if action != SequenceAction.transcript:
+        if action not in FLANK_ACTIONS:
             raise GffreadError(
                 "buffer_not_supported",
-                "buffer_bp is only supported with action=transcript",
+                "buffer_bp is only supported with action=transcript or genomic",
                 buffer_bp=buffer_bp,
                 action=action.value,
             )

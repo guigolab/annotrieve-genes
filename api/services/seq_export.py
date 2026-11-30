@@ -154,7 +154,7 @@ class _Job:
 
 def _effective_buffer(res: Resolved, window: GenomicWindow, req: SeqRequest) -> int:
     buffer_bp = req.buffer_bp
-    if buffer_bp and req.action is SequenceAction.transcript:
+    if buffer_bp and req.action in (SequenceAction.transcript, SequenceAction.genomic):
         tx_start = min(m.start for m in res.models.values())
         tx_end = max(m.end for m in res.models.values())
         return max(0, min(buffer_bp, tx_start - window.start, window.stop - tx_end))

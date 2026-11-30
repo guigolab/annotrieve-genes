@@ -25,6 +25,7 @@ RUN git clone --depth 1 --branch "${GFFREAD_REF}" \
     && (./gffread/gffread -h 2>&1 || true) | grep -E -- '-y' \
     && (./gffread/gffread -h 2>&1 || true) | grep -E -- '-W' \
     && (./gffread/gffread -h 2>&1 || true) | grep -F -- '--w-add' \
+    && (./gffread/gffread -h 2>&1 || true) | grep -E -- '(^|[[:space:]])-u([[:space:]]|$)' \
     && cp gffread/gffread /usr/local/bin/gffread
 
 

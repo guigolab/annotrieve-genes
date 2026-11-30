@@ -228,7 +228,7 @@ def parse_request(body: dict) -> SeqRequest:
     try:
         action = SequenceAction(action_raw)
     except ValueError:
-        raise _bad("action must be cds, transcript or protein", "validation_error",
+        raise _bad("action must be cds, transcript, protein or genomic", "validation_error",
                    field="action", value=action_raw) from None
 
     try:
@@ -238,8 +238,9 @@ def parse_request(body: dict) -> SeqRequest:
     if not 0 <= buffer_bp <= MAX_SEQUENCES_BUFFER_BP:
         raise _bad(f"buffer_bp must be between 0 and {MAX_SEQUENCES_BUFFER_BP}",
                    "validation_error", field="buffer_bp", max_buffer_bp=MAX_SEQUENCES_BUFFER_BP)
-    if buffer_bp and action is not SequenceAction.transcript:
-        raise _bad("buffer_bp is only supported with action=transcript", "buffer_not_supported",
+    if buffer_bp and action not in (SequenceAction.transcript, SequenceAction.genomic):
+        raise _bad("buffer_bp is only supported with action=transcript or genomic",
+                   "buffer_not_supported",
                    action=action.value, buffer_bp=buffer_bp)
 
     spec = body.get("transcript")
