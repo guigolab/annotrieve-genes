@@ -1,6 +1,7 @@
 """Health check route: reports what the search API can actually serve."""
 from __future__ import annotations
 
+import json
 import sqlite3
 
 from fastapi import APIRouter
@@ -12,8 +13,43 @@ from helpers.presence import (
     presence_enabled,
     presence_reader,
 )
+from settings import presence_dir
 
 router = APIRouter()
+
+# Written by the weekly sync (gene_corpus/sync.py) next to the ``current`` link.
+SYNC_STATUS_FILE = "sync_status.json"
+_SYNC_KEYS = ("started_at", "finished_at", "outcome", "failed_step", "data_version")
+
+
+def _build_dates(conn: sqlite3.Connection) -> dict:
+    """When the published index was built, and when the Annotrieve catalogue it mirrors was read."""
+    rows = dict(conn.execute(
+        "SELECT key, value FROM meta WHERE key IN ('built_at', 'catalogue_loaded_at')"
+    ).fetchall())
+    out = {}
+    if rows.get("built_at"):
+        out["built_at"] = rows["built_at"]
+    if rows.get("catalogue_loaded_at"):
+        out["catalogue_date"] = rows["catalogue_loaded_at"]
+    return out
+
+
+def _last_sync() -> dict | None:
+    """The latest weekly sync's outcome, or None when no sync has run (or its file is unreadable)."""
+    root = presence_dir()
+    if root is None:
+        return None
+    path = root / SYNC_STATUS_FILE
+    try:
+        if path.stat().st_size > 65536:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {k: data[k] for k in _SYNC_KEYS if data.get(k) is not None}
 
 
 def _corpus_counts(conn: sqlite3.Connection) -> dict | None:
@@ -45,6 +81,10 @@ def _check_presence() -> dict:
     corpus = _corpus_counts(reader.conn)
     if corpus is not None:
         out["corpus"] = corpus
+    out.update(_build_dates(reader.conn))
+    sync = _last_sync()
+    if sync is not None:
+        out["sync"] = sync
     if not (reader.path.parent / LOCI_FILE).is_file():
         out["loci"] = "unpublished"
         return out

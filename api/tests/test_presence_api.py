@@ -46,7 +46,8 @@ def build_presence(path: Path) -> None:
             encode_postings(alias, MAX_ORD) if alias else None))
     conn.executemany("INSERT INTO meta VALUES (?,?)",
                      [("data_version", "abc123"), ("schema_version", "1"),
-                      ("n_annotations", "4"), ("n_annotations_with_names", "3")])
+                      ("n_annotations", "4"), ("n_annotations_with_names", "3"),
+                      ("built_at", "2026-11-30T01:42:00"), ("catalogue_loaded_at", "2026-11-30T00:01:02Z")])
     conn.commit()
     conn.close()
 
@@ -273,6 +274,23 @@ def test_health_reports_version_and_lookup(presence_client) -> None:
     assert body["status"] == "ok" and body["data_version"] == "abc123"
     assert body["lookup"] == "ok" and body["loci"] == "unpublished" and body["index"] == "disk"
     assert body["corpus"] == {"n_annotations": 4, "n_annotations_with_names": 3}
+    assert body["built_at"] == "2026-11-30T01:42:00" and body["catalogue_date"] == "2026-11-30T00:01:02Z"
+    assert "sync" not in body                                  # no sync has run
+
+
+def test_health_reports_the_last_weekly_sync(presence_client) -> None:
+    import json
+
+    client, root = presence_client
+    (root / "sync_status.json").write_text(json.dumps({
+        "started_at": "2026-11-30T00:00:01Z", "finished_at": "2026-11-30T02:10:00Z",
+        "outcome": "failed", "failed_step": "stage", "error": "x" * 50, "data_version": "abc"}))
+    body = client.get("/health").json()
+    assert body["status"] == "ok"                              # the published index still serves
+    assert body["sync"] == {"started_at": "2026-11-30T00:00:01Z", "finished_at": "2026-11-30T02:10:00Z",
+                            "outcome": "failed", "failed_step": "stage", "data_version": "abc"}
+    (root / "sync_status.json").write_text("not json")
+    assert "sync" not in client.get("/health").json()
 
 
 def test_health_fails_when_nothing_is_published(presence_client) -> None:
