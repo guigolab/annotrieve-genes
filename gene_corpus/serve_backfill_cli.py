@@ -4,6 +4,9 @@ Sub-commands for the sidecar / manifest side of ``serve_build``.
     python -m gene_corpus.serve_build catalogue --work-dir DIR [--api-base URL | --tsv-file F]
     python -m gene_corpus.serve_build sidecars  --work-dir DIR [--workers 2] [--force] [--sample N]
     python -m gene_corpus.serve_build status    --work-dir DIR
+    python -m gene_corpus.serve_build build --no-publish ...   # stage v<data_version>/ only
+    python -m gene_corpus.serve_build loci --version-dir DIR   # build into a staged version
+    python -m gene_corpus.serve_build publish --version-dir DIR  # check it, switch current
 
 Defaults: shards in ``<work-dir>/per_gff``, manifest at ``<work-dir>/serve/manifest.sqlite``.
 Sidecars are written next to the shards (``per_gff/<id>/sidecar.tsv.gz``). Memory stays
@@ -36,7 +39,7 @@ from gene_corpus.sql.manifest import (
     work_shard,
 )
 
-COMMANDS = ("catalogue", "sidecars", "status", "build", "missing", "loci", "loci-ref")
+COMMANDS = ("catalogue", "sidecars", "status", "build", "missing", "loci", "loci-ref", "publish")
 
 
 def _log(msg: str) -> None:
@@ -85,6 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--limit-annotations", type=int, default=None, help="trial build: first N annotations")
     b.add_argument("--verify-annotations", type=int, default=30)
     b.add_argument("--keep-runs", action="store_true")
+    b.add_argument("--no-publish", action="store_true",
+                   help="stage v<data_version>/ but leave current as it is (then loci, loci-ref, "
+                        "publish --version-dir)")
 
     lo = sub.add_parser("loci", help="build loci.sqlite next to the current presence.sqlite")
     _common(lo)
@@ -94,12 +100,22 @@ def build_parser() -> argparse.ArgumentParser:
                     help="named genes held in memory per batch (default 300000)")
     lo.add_argument("--verify-annotations", type=int, default=30)
     lo.add_argument("--keep-runs", action="store_true")
+    lo.add_argument("--version-dir", type=Path, default=None,
+                    help="version directory to build into (default: the one current points to)")
 
     lr = sub.add_parser("loci-ref", help="build loci_ref.sqlite (locus_ref lookup) for the current "
                                          "loci.sqlite; no rebuild of loci.sqlite")
     _common(lr)
     lr.add_argument("--out-dir", type=Path, default=None, help="default: <work-dir>/serve")
     lr.add_argument("--tmp-dir", type=Path, default=None, help="default: <out-dir>/tmp (NFS)")
+    lr.add_argument("--version-dir", type=Path, default=None,
+                    help="version directory to build into (default: the one current points to)")
+
+    pu = sub.add_parser("publish", help="check a staged version directory (presence, loci, "
+                                        "loci_ref agree) and point current at it")
+    _common(pu)
+    pu.add_argument("--out-dir", type=Path, default=None, help="default: <work-dir>/serve")
+    pu.add_argument("--version-dir", type=Path, required=True)
 
     m = sub.add_parser("missing", help="list catalogue annotations that have no shard yet")
     _common(m)
@@ -260,6 +276,37 @@ def _cmd_sidecars(args) -> int:
     return 130 if interrupted else (1 if failures else 0)
 
 
+def _version_dir(args, out_dir: Path) -> Path | None:
+    """``--version-dir`` when given, else the published one; None (after a message) if absent."""
+    if getattr(args, "version_dir", None) is not None:
+        vd = args.version_dir
+        if not (vd / "presence.sqlite").is_file():
+            print(f"no presence.sqlite in {vd} (run `build --no-publish` first)", file=sys.stderr)
+            return None
+        return vd.resolve()
+    current = out_dir / "current"
+    if not current.exists():
+        print(f"no published presence index at {current} (run `build` first)", file=sys.stderr)
+        return None
+    return current.resolve()
+
+
+def _cmd_publish(args) -> int:
+    from gene_corpus.sql.publish import check_version_dir
+    from gene_corpus.sql.serve_presence import BuildError, switch_current
+
+    out_dir = args.out_dir or (args.work_dir / "serve")
+    try:
+        meta = check_version_dir(args.version_dir.resolve())
+        switch_current(out_dir, args.version_dir.resolve())
+    except BuildError as exc:
+        print(f"PUBLISH REFUSED: {exc}", file=sys.stderr)
+        return 1
+    print(f"published {args.version_dir.name} ({meta.get('n_annotations')} annotations, "
+          f"{meta.get('n_names')} names); current -> {(out_dir / 'current').resolve().name}")
+    return 0
+
+
 def _cmd_loci(args) -> int:
     import json
 
@@ -268,11 +315,9 @@ def _cmd_loci(args) -> int:
 
     per_gff, manifest = _paths(args)
     out_dir = args.out_dir or (args.work_dir / "serve")
-    current = out_dir / "current"
-    if not current.exists():
-        print(f"no published presence index at {current} (run `build` first)", file=sys.stderr)
+    version_dir = _version_dir(args, out_dir)
+    if version_dir is None:
         return 2
-    version_dir = current.resolve()
     building = out_dir / ".loci.building.sqlite"
     try:
         stats = build_loci(
@@ -296,11 +341,9 @@ def _cmd_loci_ref(args) -> int:
     from gene_corpus.sql.serve_presence import BuildError
 
     out_dir = args.out_dir or (args.work_dir / "serve")
-    current = out_dir / "current"
-    if not current.exists():
-        print(f"no published index at {current}", file=sys.stderr)
+    version_dir = _version_dir(args, out_dir)
+    if version_dir is None:
         return 2
-    version_dir = current.resolve()
     loci = version_dir / LOCI_FILE
     if not loci.exists():
         print(f"no {loci} (run `loci` first)", file=sys.stderr)
@@ -385,7 +428,7 @@ def _cmd_build(args) -> int:
     import json
 
     from gene_corpus.sql.presence_from_sidecars import build_from_sidecars
-    from gene_corpus.sql.serve_presence import BuildError, publish_version
+    from gene_corpus.sql.serve_presence import BuildError, publish_version, stage_version
 
     per_gff, manifest = _paths(args)
     if not manifest.exists():
@@ -410,6 +453,14 @@ def _cmd_build(args) -> int:
         os.replace(building, part / "presence.sqlite")
         (part / "build_report.json").write_text(json.dumps(stats, indent=2))
         print(f"partial build written to {part / 'presence.sqlite'} (current not changed)")
+    elif args.no_publish:
+        try:
+            version_dir = stage_version(out_dir, building, stats)
+        except BuildError as exc:
+            print(f"STAGE REFUSED: {exc}", file=sys.stderr)
+            building.unlink(missing_ok=True)
+            return 1
+        print(f"staged {version_dir} (current not changed)")
     else:
         final = publish_version(out_dir, building, stats)
         print(f"published {final}; current -> {(out_dir / 'current').resolve().name}")
@@ -420,5 +471,5 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     return {"catalogue": _cmd_catalogue, "sidecars": _cmd_sidecars, "status": _cmd_status,
             "build": _cmd_build, "missing": _cmd_missing,
-            "loci": _cmd_loci, "loci-ref": _cmd_loci_ref}[
+            "loci": _cmd_loci, "loci-ref": _cmd_loci_ref, "publish": _cmd_publish}[
         args.command](args)

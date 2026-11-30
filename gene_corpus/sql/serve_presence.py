@@ -100,20 +100,53 @@ def _alias_only_count(sym: list[int], alias: list[int]) -> int:
     return len(set(alias).difference(sym))
 
 
+def current_version_dir(out_dir: Path) -> Path | None:
+    """The directory ``out_dir/current`` points to, or None when nothing is published."""
+    link = out_dir / "current"
+    return link.resolve() if link.exists() else None
+
+
+def stage_version(out_dir: Path, built_file: Path, stats: dict) -> Path:
+    """
+    Move ``built_file`` into ``out_dir/v<data_version>/presence.sqlite`` without publishing
+    it; return the version directory. Refuses the live directory (it would be changed under
+    the API). Leftover loci files of an earlier attempt in that directory are removed: they
+    are rebuilt from the new presence file before ``switch_current``.
+    """
+    version_dir = out_dir / f"v{stats['data_version']}"
+    if current_version_dir(out_dir) == version_dir.resolve():
+        raise BuildError(f"{version_dir.name} is already the published version (nothing changed)")
+    version_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("loci.sqlite", "loci_ref.sqlite", "loci_report.json", "loci_ref_report.json"):
+        (version_dir / name).unlink(missing_ok=True)
+    os.replace(built_file, version_dir / "presence.sqlite")
+    (version_dir / "build_report.json").write_text(json.dumps(stats, indent=2))
+    return version_dir
+
+
+def switch_current(out_dir: Path, version_dir: Path) -> None:
+    """Point ``out_dir/current`` at ``version_dir`` in one atomic step (relative link)."""
+    if version_dir.parent.resolve() != out_dir.resolve():
+        raise BuildError(f"{version_dir} is not inside {out_dir}")
+    tmp_link = out_dir / ".current.tmp"
+    if tmp_link.is_symlink() or tmp_link.exists():
+        tmp_link.unlink()
+    tmp_link.symlink_to(version_dir.name)  # relative target
+    os.replace(tmp_link, out_dir / "current")
+
+
 def publish_version(out_dir: Path, built_file: Path, stats: dict) -> Path:
     """
     Move ``built_file`` into ``out_dir/v<data_version>/presence.sqlite`` and switch
     the ``out_dir/current`` symlink to that directory in one atomic step.
     Older version directories are left in place (the API may still have them open).
+    Used by a plain ``build``; the weekly sync stages, builds the loci files, checks, then
+    calls ``switch_current`` once.
     """
     version_dir = out_dir / f"v{stats['data_version']}"
     version_dir.mkdir(parents=True, exist_ok=True)
     final = version_dir / "presence.sqlite"
     os.replace(built_file, final)
     (version_dir / "build_report.json").write_text(json.dumps(stats, indent=2))
-    tmp_link = out_dir / ".current.tmp"
-    if tmp_link.is_symlink() or tmp_link.exists():
-        tmp_link.unlink()
-    tmp_link.symlink_to(version_dir.name)  # relative target
-    os.replace(tmp_link, out_dir / "current")
+    switch_current(out_dir, version_dir)
     return final

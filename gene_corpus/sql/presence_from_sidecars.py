@@ -18,6 +18,13 @@ Algorithm, two-level external merge (flat memory, scratch on the NFS work area):
 Memory: one open gzip reader per sidecar in a batch (about 256 x ~50 KiB) and one per run
 (about 70), plus one name's ordinal lists. Expected peak well under 200 MiB.
 
+``data_version`` fingerprints the build's *inputs* (``input_fingerprint``): every column of
+every annotation row in the build (ordinal, ids, taxid, organism, assembly, source, release
+date, GFF path, shard and sidecar fingerprints, name-row count), its lineage rows, the trial
+options and ``SCHEMA_VERSION``. So it is known before building (``predict_data_version``: the
+weekly sync skips a week where nothing changed), and a metadata-only change (a moved GFF, a
+corrected taxid) is a new version.
+
 Validation (no legacy tables involved): per-annotation row counts read from each sidecar
 equal the manifest, sidecar and manifest fingerprints agree, sorted order is enforced,
 (annotation, name, kind) pair totals equal the sum of the posting sizes, and the postings
@@ -112,6 +119,41 @@ def _name_groups(runs: list[Path]) -> Iterator[tuple[str, list[int], list[int]]]
         yield name, sym, alias
 
 
+def input_fingerprint(manifest: sqlite3.Connection, rows: list[tuple], *,
+                      name_prefix: str | None = None, limit_annotations: int | None = None) -> str:
+    """The ``data_version`` of a build of ``rows`` (see the module doc). Streams the lineage."""
+    sha = hashlib.sha256()
+    for r in rows:
+        sha.update(("\x1f".join("" if v is None else str(v) for v in r) + "\n").encode())
+    wanted = {r[0] for r in rows}
+    for ord_, taxid in manifest.execute("SELECT ord, taxid FROM lineage ORDER BY ord, taxid"):
+        if ord_ in wanted:
+            sha.update(f"L{ord_}:{taxid};".encode())
+    prefix = name_prefix.casefold() if name_prefix else None
+    sha.update(f"prefix:{prefix}:limit:{limit_annotations}".encode())
+    # The schema is part of the version: the same data in a new shape is a new version.
+    sha.update(f"schema:{SCHEMA_VERSION}".encode())
+    return sha.hexdigest()[:16]
+
+
+def predict_data_version(manifest_path: Path) -> str | None:
+    """The ``data_version`` a full build would get now; None when nothing is buildable."""
+    manifest = sqlite3.connect(f"file:{manifest_path}?mode=ro", uri=True)
+    try:
+        rows = _select_annotations(manifest, None)
+        return input_fingerprint(manifest, rows) if rows else None
+    finally:
+        manifest.close()
+
+
+def _manifest_meta(manifest: sqlite3.Connection, key: str) -> str | None:
+    try:
+        row = manifest.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return row[0] if row else None
+
+
 def _select_annotations(manifest: sqlite3.Connection, limit: int | None) -> list[tuple]:
     sql = ("SELECT ord, annotation_id, taxid, organism_name, assembly_accession, assembly_name, "
            "source_database, release_date, gff_path, shard_fingerprint, sidecar_fingerprint, "
@@ -148,6 +190,9 @@ def build_from_sidecars(
         if r[2] is None:
             raise BuildError(f"annotation {r[1]} has no taxid (run `catalogue`)")
     max_ord = max(r[0] for r in rows)
+    data_version = input_fingerprint(manifest, rows, name_prefix=name_prefix,
+                                     limit_annotations=limit_annotations)
+    catalogue_loaded_at = _manifest_meta(manifest, "catalogue_loaded_at")
     named = [r for r in rows if (r[11] or 0) > 0]
     log(f"annotations in build: {len(rows):,} ({len(named):,} with names), max ord {max_ord}")
 
@@ -158,7 +203,6 @@ def build_from_sidecars(
     counts: dict[int, int] = {}
     pairs_sym = pairs_alias = run_lines = 0
     paths: dict[int, Path] = {}
-    sha = hashlib.sha256()
     try:
         for i in range(0, len(named), batch):
             chunk = named[i:i + batch]
@@ -175,7 +219,6 @@ def build_from_sidecars(
                 if int(header.get("n_name_rows", -1)) != r[11]:
                     raise BuildError(f"{aid}: n_name_rows differs between sidecar and manifest")
                 paths[ord_] = path
-                sha.update(f"{ord_}:{r[10]};".encode())
                 streams.append(_annotation_names(path, ord_, counts, prefix))
             run_path = run_dir / f"run-{len(runs):05d}.tsv.gz"
             n, s, a = _write_run(run_path, heapq.merge(*streams))
@@ -262,10 +305,6 @@ def build_from_sidecars(
                     f"pair totals differ: runs sym={pairs_sym:,} alias={pairs_alias:,}, "
                     f"postings sym={got_sym:,} alias={got_alias:,}")
 
-            sha.update(f"{n_names}:{pairs_sym}:{pairs_alias}:{prefix}:{limit_annotations}".encode())
-            # The schema is part of the version: the same data in a new shape is a new version.
-            sha.update(f"schema:{SCHEMA_VERSION}".encode())
-            data_version = sha.hexdigest()[:16]
             meta = {
                 "schema_version": str(SCHEMA_VERSION),
                 "data_version": data_version,
@@ -278,6 +317,8 @@ def build_from_sidecars(
                 "max_ord": str(max_ord),
                 "partial": "1" if partial else "0",
             }
+            if catalogue_loaded_at:
+                meta["catalogue_loaded_at"] = catalogue_loaded_at
             out.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", list(meta.items()))
             out.commit()
 
@@ -292,6 +333,7 @@ def build_from_sidecars(
     stats = {
         "data_version": data_version,
         "partial": partial,
+        "catalogue_loaded_at": catalogue_loaded_at,
         "source": "sidecars",
         "n_annotations": len(rows),
         "n_annotations_with_names": len(named),
