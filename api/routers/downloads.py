@@ -20,7 +20,7 @@ from helpers.client_ip import client_ip, owner_key
 from helpers.concurrency import plan_slot
 from helpers.cursor import QueryError
 from helpers.errors import error_detail, http_for_query_error
-from services.seq_export import count_sequences, run_export
+from services.seq_export import PlanCount, count_plan, count_sequences, run_export
 from services.seq_request import SeqRequest, parse_request
 from services.seq_resolve import GeneResolver, SeqError
 from services.seq_results import (
@@ -172,6 +172,23 @@ def _count(src: Source, req: SeqRequest):
         raise http_for_query_error(exc) from exc
 
 
+def _count_plan(src: Source, req: SeqRequest, counted) -> "PlanCount | None":
+    """The dry run's sequence count; None when it cannot be given cheaply or right now."""
+    if not counted.complete or counted.n_genes == 0:
+        return None
+    if counted.n_genes > int(settings.SEQUENCES_PRECOUNT_MAX_GENES):
+        return None
+    try:
+        with plan_slot():
+            return count_plan(req, src.items(), int(settings.SEQUENCES_MAX_SEQUENCES))
+    except HTTPException as exc:
+        if exc.status_code == 503:        # readers busy: the estimate still has the gene count
+            return None
+        raise
+    except SeqError:
+        return None
+
+
 def _payload(request: Request, rid: str, st: dict) -> dict:
     """The status of a download, as every route shows it."""
     base = f"{_base(request)}/downloads/{rid}"
@@ -239,12 +256,20 @@ def create_download(body: DownloadBody, request: Request,
         status = read_status(rid)
         if dry_run:
             counted = _count(src, req)
+            plan = _count_plan(src, req, counted)
             return {
                 "data_version": src.data_version, "id": rid,
                 "n_genes": counted.n_genes if counted.complete else None,
                 "n_genes_at_least": counted.n_genes, "complete": counted.complete,
+                # What the FASTA would hold, from the GFFs: sequences given by the transcript choice
+                # and the genes skipped (for example no CDS). Null when it was not counted (more
+                # genes than SEQUENCES_PRECOUNT_MAX_GENES, or the GFF readers are busy).
+                "n_sequences": plan.n_sequences if plan and plan.complete else None,
+                "n_sequences_at_least": plan.n_sequences if plan else None,
+                "n_skipped": plan.n_skipped if plan and plan.complete else None,
+                "skip_reasons": plan.reasons if plan and plan.complete else None,
                 "est_bp_upper_bound": counted.bp_upper_bound, "max_genes": req.max_genes,
-                "over_limit": not counted.complete,
+                "over_limit": (not counted.complete) or bool(plan and not plan.complete),
                 "max_sequences": int(settings.SEQUENCES_MAX_SEQUENCES),
                 "cached": bool(status and status["state"] == "done" and _stored_file(rid)),
                 "terms": src.terms(),

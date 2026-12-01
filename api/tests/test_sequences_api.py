@@ -268,6 +268,41 @@ def test_estimate_and_limits(seq_client):
     assert none.status_code == 404 and none.json()["detail"]["code"] == "no_genes_matched"
 
 
+def test_estimate_counts_sequences_and_skipped_genes_like_the_download(seq_client):
+    client, _ = seq_client
+    est = estimate(client, TP53).json()
+    assert est["n_sequences"] == 5 and est["n_skipped"] == 0 and est["skip_reasons"] == {}
+    # More than one transcript per gene: the sequences are counted, not the genes.
+    allx = estimate(client, {**TP53, "transcript": "all"}).json()
+    done = dl(client, {**TP53, "transcript": "all"})
+    assert allx["n_genes"] == 5 and allx["n_sequences"] == int(done.headers["X-Sequence-Count"]) > 5
+    # A non-coding gene is skipped for CDS (and counted as such), and fine as a transcript.
+    nc = {"query": {"names": ["uniq1"], "alias": "off"}, "action": "cds"}
+    cds = estimate(client, nc).json()
+    assert cds["n_genes"] == 1 and cds["n_sequences"] == 0
+    assert cds["n_skipped"] == 1 and cds["skip_reasons"] == {"no_cds": 1}
+    assert dl(client, nc).headers["X-Sequence-Count"] == "0"
+    tx = estimate(client, {**nc, "action": "transcript"}).json()
+    assert tx["n_sequences"] == 1 and tx["n_skipped"] == 0
+
+
+def test_estimate_keeps_the_gene_count_when_the_sequences_cannot_be_counted(seq_client, monkeypatch):
+    import threading
+    from helpers import concurrency
+    from settings import settings
+    client, _ = seq_client
+    taken = threading.Semaphore(1)
+    taken.acquire()
+    monkeypatch.setattr(concurrency, "_PLAN_SEMAPHORE", taken)             # readers busy
+    busy = estimate(client, TP53)
+    assert busy.status_code == 200
+    assert busy.json()["n_genes"] == 5 and busy.json()["n_sequences"] is None
+    taken.release()
+    monkeypatch.setattr(settings, "SEQUENCES_PRECOUNT_MAX_GENES", 2)       # too many genes to read
+    far = estimate(client, TP53).json()
+    assert far["n_genes"] == 5 and far["n_sequences"] is None and far["n_skipped"] is None
+
+
 def test_a_download_is_queued_polled_and_fetched(seq_client):
     client, _ = seq_client
     from services.seq_runner import stop_runner

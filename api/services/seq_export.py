@@ -238,25 +238,49 @@ def _run_group(jobs: list[_Job], req: SeqRequest, work: Path, deadline: float
     return out
 
 
-def count_sequences(req: SeqRequest, items: Iterable[Item], limit: int) -> int:
+@dataclass
+class PlanCount:
+    """What a request would give, from the GFF slices only."""
+    n_sequences: int
+    n_skipped: int
+    reasons: dict[str, int]
+    #: False when the count stopped early (above the limit): the numbers are lower bounds.
+    complete: bool
+
+
+def count_plan(req: SeqRequest, items: Iterable[Item], limit: int) -> PlanCount:
     """
-    Sequences the request would give, from the GFF slices only (no network); stops once the count
-    is above ``limit``. Genes that cannot be resolved give none (they are skipped later).
+    Sequences the request would give and genes it would skip (with the reason), from the GFF
+    slices only (no network). Stops once the sequence count is above ``limit``. A gene that cannot
+    be resolved gives none and is counted as skipped, as the export does later.
     """
     resolver = GeneResolver(req.action.value, req.rule, req.buffer_bp)
-    total = 0
+    total = skipped = 0
+    reasons: Counter = Counter()
+    complete = True
     try:
-        for _ref, gene, _reason in items:
+        for _ref, gene, reason in items:
             if gene is None:
+                skipped += 1
+                reasons[reason or "unresolved"] += 1
                 continue
             res = resolver.resolve(gene)
             if res.ok:
                 total += len(res.chosen)
                 if total > limit:
+                    complete = False
                     break
+            else:
+                skipped += 1
+                reasons[res.reason or "unresolved"] += 1
     finally:
         resolver.close()
-    return total
+    return PlanCount(total, skipped, dict(reasons), complete)
+
+
+def count_sequences(req: SeqRequest, items: Iterable[Item], limit: int) -> int:
+    """Sequences the request would give (see ``count_plan``); stops once above ``limit``."""
+    return count_plan(req, items, limit).n_sequences
 
 
 def _row(*cols) -> str:
