@@ -138,28 +138,39 @@ def list_gene_xrefs(
     *,
     limit: int = DEFAULT_LIMIT,
     offset: int = 0,
+    namespace: str | None = None,
+    level: int | None = None,
 ) -> dict | None:
-    """Paginated xref chips for one gene. None when the gene is missing."""
+    """
+    Paginated xrefs of one gene, optionally of one stored ``namespace`` and/or one ``level``
+    (0 gene, 1 transcript, 2 CDS). None when the gene is missing.
+
+    ``total`` counts the rows the filters keep. ``namespaces`` always describes the whole gene (the
+    filters do not change it): per namespace its row count and the count per level, so a client can
+    show "GO 23, InterPro 12" without loading the rows.
+    """
     if not gene_exists(conn, local_id):
         return None
 
     limit = clamp_limit(limit)
     offset = clamp_offset(offset)
-    total = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM gene_xref WHERE local_id = ?",
-            (int(local_id),),
-        ).fetchone()[0]
-    )
+    where, args = "local_id = ?", [int(local_id)]
+    if namespace is not None:
+        where += " AND namespace = ?"
+        args.append(namespace)
+    if level is not None:
+        where += " AND via_level = ?"
+        args.append(int(level))
+    total = int(conn.execute(f"SELECT COUNT(*) FROM gene_xref WHERE {where}", args).fetchone()[0])
     rows = conn.execute(
-        """
+        f"""
         SELECT namespace, accession, display, origin, via_level
         FROM gene_xref
-        WHERE local_id = ?
+        WHERE {where}
         ORDER BY namespace ASC, accession ASC
         LIMIT ? OFFSET ?
         """,
-        (int(local_id), limit, offset),
+        [*args, limit, offset],
     ).fetchall()
     results = [
         {
@@ -171,6 +182,22 @@ def list_gene_xrefs(
         }
         for row in rows
     ]
+    summary: dict[str, dict] = {}
+    for row in conn.execute(
+        """
+        SELECT namespace, via_level, COUNT(*) AS n
+        FROM gene_xref WHERE local_id = ?
+        GROUP BY namespace, via_level ORDER BY namespace
+        """,
+        (int(local_id),),
+    ):
+        ns = str(row["namespace"])
+        entry = summary.setdefault(ns, {
+            "namespace": ns, "slug": namespace_slug(ns), "kind": namespace_kind(ns),
+            "count": 0, "by_level": {"0": 0, "1": 0, "2": 0},
+        })
+        entry["count"] += int(row["n"])
+        entry["by_level"][str(int(row["via_level"]))] = int(row["n"])
     # annotation_id / local_id are path context only; not echoed.
     _ = annotation_id
     return page_envelope(
@@ -178,6 +205,7 @@ def list_gene_xrefs(
         limit=limit,
         offset=offset,
         results=results,
+        namespaces=list(summary.values()),
     )
 
 

@@ -189,12 +189,26 @@ def get_annotation_gene_xrefs(
     offset: int = Query(0, ge=0, le=MAX_OFFSET),
     cursor: str | None = Query(
         None, description="`next_cursor` of the previous page; use it instead of `offset`"),
+    namespace: str | None = Query(
+        None,
+        description=(
+            "Only this namespace: the `slug` from the namespaces list, the stored name or a public "
+            "short prefix. `namespaces` in the answer still covers the whole gene."
+        ),
+    ),
+    level: int | None = Query(
+        None, ge=0, le=2, description="Only xrefs found at this level: 0 gene, 1 transcript, 2 CDS."),
 ):
-    """Paginated xref chips for one gene in this annotation's shard."""
+    """Paginated xrefs of one gene in this annotation's shard, with a per-namespace summary."""
     try:
         offset = resolve_offset(cursor, offset)
     except QueryError as exc:
         raise http_for_query_error(exc) from exc
+    stored_ns = None
+    if namespace is not None:
+        stored_ns = resolve_path_namespace(namespace)
+        if stored_ns is None:
+            raise http_error(404, "namespace_not_found", f"Namespace {namespace!r} not found")
     conn = annotation_shard(annotation_id)
     try:
         try:
@@ -204,6 +218,8 @@ def get_annotation_gene_xrefs(
                 local_id,
                 limit=limit,
                 offset=offset,
+                namespace=stored_ns,
+                level=level,
             )
         except ValueError as exc:
             raise HTTPException(
@@ -264,7 +280,9 @@ def get_gene_xrefs_by_locus_ref(
     offset: int = Query(0, ge=0, le=MAX_OFFSET),
     cursor: str | None = Query(
         None, description="`next_cursor` of the previous page; use it instead of `offset`"),
+    namespace: str | None = Query(None, description="Only this namespace (see the nested route)."),
+    level: int | None = Query(None, ge=0, le=2, description="Only this level: 0 gene, 1 transcript, 2 CDS."),
 ):
     """Cross-references of one gene by its `locus_ref`; same answer as the nested route."""
     annotation_id, local_id = _split_locus_ref(locus_ref)
-    return get_annotation_gene_xrefs(annotation_id, local_id, limit, offset, cursor)
+    return get_annotation_gene_xrefs(annotation_id, local_id, limit, offset, cursor, namespace, level)

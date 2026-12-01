@@ -377,6 +377,37 @@ def test_gene_xrefs_offset(client: TestClient) -> None:
     assert r.json()["total"] >= 3
 
 
+def test_gene_xrefs_summary_and_filters(client: TestClient) -> None:
+    url = "/annotations/ann-human/genes/10/xrefs"
+    whole = client.get(url).json()
+    summary = {n["namespace"]: n for n in whole["namespaces"]}
+    assert {"symbol", "go"} <= set(summary)
+    assert sum(n["count"] for n in summary.values()) == whole["total"]
+    assert all(sum(n["by_level"].values()) == n["count"] for n in summary.values())
+    assert summary["go"]["slug"] == "go" and summary["go"]["kind"] == "database"
+    only = client.get(url, params={"namespace": "go"}).json()
+    assert only["total"] == summary["go"]["count"]
+    assert {r["namespace"] for r in only["results"]} == {"go"}
+    assert only["namespaces"] == whole["namespaces"]          # the summary ignores the filters
+    for lvl in (0, 1, 2):
+        got = client.get(url, params={"level": lvl}).json()
+        assert {r["via_level"] for r in got["results"]} <= {lvl}
+        assert got["total"] == sum(n["by_level"][str(lvl)] for n in summary.values())
+    both = client.get(url, params={"namespace": "go", "level": 0}).json()
+    assert both["total"] == summary["go"]["by_level"]["0"]
+    paged = client.get(url, params={"limit": 1, "offset": 1}).json()
+    assert len(paged["results"]) == 1 and paged["offset"] == 1 and paged["total"] == whole["total"]
+
+
+def test_gene_xrefs_filter_errors(client: TestClient) -> None:
+    url = "/annotations/ann-human/genes/10/xrefs"
+    none = client.get(url, params={"namespace": "no-such-db"})
+    assert none.status_code == 200 and none.json()["total"] == 0 and none.json()["results"] == []
+    assert client.get(url, params={"level": 3}).status_code == 422
+    same = client.get("/genes/ann-human:10/xrefs", params={"namespace": "go", "level": 0}).json()
+    assert same == client.get(url, params={"namespace": "go", "level": 0}).json()
+
+
 def test_gene_xrefs_missing(client: TestClient) -> None:
     r = client.get("/annotations/ann-human/genes/999/xrefs")
     assert r.status_code == 404

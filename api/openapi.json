@@ -1011,7 +1011,7 @@
     },
     "/annotations/{annotation_id}/genes/{local_id}/xrefs": {
       "get": {
-        "description": "Paginated xref chips for one gene in this annotation's shard.",
+        "description": "Paginated xrefs of one gene in this annotation's shard, with a per-namespace summary.",
         "operationId": "get_annotation_gene_xrefs_annotations__annotation_id__genes__local_id__xrefs_get",
         "parameters": [
           {
@@ -1074,6 +1074,44 @@
               ],
               "description": "`next_cursor` of the previous page; use it instead of `offset`",
               "title": "Cursor"
+            }
+          },
+          {
+            "description": "Only this namespace: the `slug` from the namespaces list, the stored name or a public short prefix. `namespaces` in the answer still covers the whole gene.",
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only this namespace: the `slug` from the namespaces list, the stored name or a public short prefix. `namespaces` in the answer still covers the whole gene.",
+              "title": "Namespace"
+            }
+          },
+          {
+            "description": "Only xrefs found at this level: 0 gene, 1 transcript, 2 CDS.",
+            "in": "query",
+            "name": "level",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only xrefs found at this level: 0 gene, 1 transcript, 2 CDS.",
+              "title": "Level"
             }
           }
         ],
@@ -1925,6 +1963,44 @@
               ],
               "description": "`next_cursor` of the previous page; use it instead of `offset`",
               "title": "Cursor"
+            }
+          },
+          {
+            "description": "Only this namespace (see the nested route).",
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only this namespace (see the nested route).",
+              "title": "Namespace"
+            }
+          },
+          {
+            "description": "Only this level: 0 gene, 1 transcript, 2 CDS.",
+            "in": "query",
+            "name": "level",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only this level: 0 gene, 1 transcript, 2 CDS.",
+              "title": "Level"
             }
           }
         ],
