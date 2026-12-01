@@ -24,6 +24,7 @@ import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 
+from gene_corpus.profiles.toga2 import PROFILE_ID as TOGA2, is_toga2
 from gene_corpus.sql.per_gff import SHARD_META_KEYS
 from gene_corpus.sql.sidecar import (
     SHARD_NAME,
@@ -142,12 +143,20 @@ def open_manifest(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
-def classify_source(source_database: str | None) -> str | None:
-    """Return ``STATUS_SKIPPED_COMMUNITY`` / ``STATUS_FAILED`` for unindexed sources, else None."""
+def classify_source(source_database: str | None, *, profile_id: str | None = None,
+                    source_url: str | None = None) -> str | None:
+    """
+    Return ``STATUS_SKIPPED_COMMUNITY`` / ``STATUS_FAILED`` for unindexed sources, else None.
+
+    Community annotations are indexed only when they are TOGA2: a shard harvested with the
+    TOGA2 profile (``profile_id``) or a catalogue row whose source URL is a TOGA2 release.
+    """
     key = (source_database or "").strip().casefold()
     if key in INDEXED_SOURCES:
         return None
     if COMMUNITY_MARKER in key:
+        if profile_id == TOGA2 or is_toga2(source_database, source_url):
+            return None
         return STATUS_SKIPPED_COMMUNITY
     return STATUS_FAILED
 
@@ -222,7 +231,7 @@ def work_shard(per_gff_root: str | Path, annotation_dir: str, force: bool = Fals
         return result
     result["meta"] = meta
 
-    skip = classify_source(meta.get("source_database"))
+    skip = classify_source(meta.get("source_database"), profile_id=meta.get("profile_id"))
     if skip == STATUS_SKIPPED_COMMUNITY:
         result["status"] = skip
         return result

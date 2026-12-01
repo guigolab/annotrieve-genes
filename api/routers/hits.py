@@ -38,7 +38,7 @@ class HitsSearchBody(BaseModel):
     exclude_taxids: list[int] | None = None
     alias: str | None = None
     sources: list[str] | str | None = Field(
-        None, description="Ensembl, GenBank and/or RefSeq; omit for all")
+        None, description="Ensembl, GenBank, RefSeq and/or CommunityRegistry; omit for all")
     min_matched: int | None = Field(
         None, description="keep annotations that match at least this many terms (symbol hits)")
     shape: str | None = Field(None, description="compact (default) | records")
@@ -106,7 +106,7 @@ def get_hits(
         ),
     ),
     sources: str | None = Query(
-        None, description="Comma-separated Ensembl, GenBank, RefSeq; omit for all"),
+        None, description="Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry; omit for all"),
     min_matched: int | None = Query(
         None, ge=1, description="Keep annotations that match at least this many terms"),
     shape: str | None = Query(

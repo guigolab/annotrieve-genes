@@ -8,6 +8,7 @@ from gene_corpus.catalog.models import AnnotationJob
 from gene_corpus.catalog.report import ReportRow
 from gene_corpus.gating import build_parse_gate
 from gene_corpus.profiles import PROFILES
+from gene_corpus.profiles.toga2 import PROFILE_ID as TOGA2, is_toga2
 
 # Report database label → profile_id
 _DATABASE_TO_PROFILE: dict[str, str] = {
@@ -17,8 +18,14 @@ _DATABASE_TO_PROFILE: dict[str, str] = {
 }
 
 
-def profile_id_for_database(database: str) -> str | None:
-    """Map annotation database string to a gene_corpus profile id."""
+def profile_id_for_database(database: str, source_url: str | None = None) -> str | None:
+    """
+    Map an annotation's database (and, for CommunityRegistry, its source URL) to a profile id.
+    CommunityRegistry annotations get the TOGA2 profile only when they come from a TOGA2
+    release; other community projects get none (skipped).
+    """
+    if is_toga2(database, source_url):
+        return TOGA2
     return _DATABASE_TO_PROFILE.get(database.strip().casefold())
 
 
@@ -51,7 +58,7 @@ def resolve_jobs(
     jobs: list[AnnotationJob] = []
 
     for row in rows:
-        profile_id = profile_id_for_database(row.database)
+        profile_id = profile_id_for_database(row.database, row.source_url)
         if profile_id is None or profile_id not in PROFILES:
             stats.skipped_no_profile += 1
             continue

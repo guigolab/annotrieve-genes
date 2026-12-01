@@ -149,7 +149,7 @@ def get_loci(
     exclude_taxids: str | None = Query(None, description="Comma-separated NCBI taxids to exclude"),
     alias: str = Query("suggest", description="off | suggest | include; off drops alias-only genes"),
     annotation_ids: str | None = Query(None, description="Restrict to these annotation ids"),
-    sources: str | None = Query(None, description="Comma-separated Ensembl, GenBank, RefSeq; omit for all"),
+    sources: str | None = Query(None, description="Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry; omit for all"),
     case_sensitive: bool = Query(False, description="Exact match on the gene's own spelling"),
     flank_bp: int = Query(0, description="Extra bases on each side of the gff_url slice"),
     format: str = Query("json", description="json | tsv | ndjson"),

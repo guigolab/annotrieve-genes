@@ -204,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    print(f"report rows (Ensembl/GenBank/RefSeq): {len(rows)}", file=sys.stderr)
+    print(f"report rows (Ensembl/GenBank/RefSeq/CommunityRegistry): {len(rows)}", file=sys.stderr)
 
     if annotation_ids:
         got = {r.annotation_id for r in rows}

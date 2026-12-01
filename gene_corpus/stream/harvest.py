@@ -63,17 +63,9 @@ _DEFAULT_GENE_ROOTS = frozenset(
 
 def _profile_bundle(profile_id: str):
     """Lazy import to avoid profiles ↔ stream circular imports."""
-    import gene_corpus.profiles.ensembl as ensembl
-    import gene_corpus.profiles.genbank as genbank
-    import gene_corpus.profiles.refseq as refseq
-    from gene_corpus.profiles import PROFILES
+    from gene_corpus.profiles import MODULES, PROFILES
 
-    modules = {
-        "ensembl": ensembl,
-        "genbank": genbank,
-        "refseq": refseq,
-    }
-    return PROFILES[profile_id], modules[profile_id]
+    return PROFILES[profile_id], MODULES[profile_id]
 
 
 def _strand_int(strand: str) -> int:
@@ -191,6 +183,11 @@ def harvest_annotation(
     child_types = gate.child_feature_types
     child_types_unknown = gate.child_types_unknown
     single = mod.SINGLE_VALUED_KEYS
+    # Optional profile hooks (TOGA2): drop some gene classes, name a gene from a child,
+    # one pass over the unfinished shard.
+    include_gene = getattr(profile, "include_gene", None)
+    name_from_child = getattr(profile, "name_from_child", None)
+    post_harvest = getattr(mod, "post_harvest", None)
 
     open_loci: list[_Locus] = []
     by_id: dict[tuple[str, str], list[_Locus]] = defaultdict(list)
@@ -390,6 +387,9 @@ def harvest_annotation(
                 # Skip top-level features with no ID — no synthetic id, no gene row.
                 if not raw_id:
                     continue
+                # Gene classes the profile does not index: no row, and its children find no parent.
+                if include_gene is not None and not include_gene(attrs):
+                    continue
                 # Internal key must be unique even when GFF IDs collide across loci.
                 gene_key = (
                     f"{line.seqid}:{line.start}-{line.end}:{raw_id}"
@@ -426,6 +426,8 @@ def harvest_annotation(
 
             for locus in attached:
                 add_xrefs(locus, ft, attrs, is_gene=False)
+                if name_from_child is not None and locus.primary_name is None:
+                    locus.primary_name = name_from_child(ft, attrs)
 
             if raw_id and ft_cf != "cds":
                 key = (line.seqid, raw_id)
@@ -434,6 +436,8 @@ def harvest_annotation(
                     transcript_to_gene[key].append(locus)
 
         flush_all_open()
+        if post_harvest is not None:
+            post_harvest(conn)
         if peak_w >= memory_flush_units:
             print(
                 f"harvest warn {job.annotation_id}: peak open-window W={peak_w} "
