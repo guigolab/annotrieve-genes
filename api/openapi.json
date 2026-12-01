@@ -808,6 +808,47 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/annotations/{annotation_id}/feature-types": {
+      "get": {
+        "description": "Feature types in this annotation's gene list, with the number of rows of each.\n\nUse it to see what `/genes` holds beyond genes (alignment records such as `cDNA_match`), and\npass the ones you want as `feature_type`. Never paged.",
+        "operationId": "get_annotation_feature_types_annotations__annotation_id__feature_types_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "annotation_id",
+            "required": true,
+            "schema": {
+              "title": "Annotation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Annotation Feature Types",
+        "tags": [
+          "annotations"
+        ]
+      }
+    },
     "/annotations/{annotation_id}/genes": {
       "get": {
         "description": "Paginated gene cards for one annotation (optional names/curies/prefix filter).",
@@ -886,6 +927,24 @@
               "description": "any (union over terms, default) or all (intersection over terms)",
               "title": "Match",
               "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated feature types to keep, such as `gene,pseudogene`; the annotation's types are listed at `/annotations/{id}/feature-types`. Rows of other types (alignment records like `cDNA_match`, for one) are left out of the list and its total.",
+            "in": "query",
+            "name": "feature_type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Comma-separated feature types to keep, such as `gene,pseudogene`; the annotation's types are listed at `/annotations/{id}/feature-types`. Rows of other types (alignment records like `cDNA_match`, for one) are left out of the list and its total.",
+              "title": "Feature Type"
             }
           },
           {

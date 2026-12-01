@@ -561,13 +561,52 @@ _PREFIX_SQL = (
 )
 
 
+def parse_feature_types(value: str | Sequence[str] | None) -> list[str] | None:
+    """Comma list (or sequence) of feature types such as ``gene,pseudogene``; ``None`` for no filter."""
+    if value is None:
+        return None
+    parts = value.split(",") if isinstance(value, str) else list(value)
+    out = sorted({p.strip() for p in parts if p and p.strip()})
+    if not out:
+        raise QueryError("feature_type needs at least one type", code="invalid_feature_type")
+    if len(out) > 50:
+        raise QueryError("feature_type takes at most 50 types", code="invalid_feature_type")
+    return out
+
+
+def _of_types(conn: sqlite3.Connection, ids: Sequence[int], types: list[str]) -> set[int]:
+    """The ids among ``ids`` whose feature type is one of ``types`` (read 500 at a time)."""
+    keep: set[int] = set()
+    marks = ",".join("?" for _ in types)
+    ordered = list(ids)
+    for i in range(0, len(ordered), 500):
+        chunk = ordered[i:i + 500]
+        q = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT local_id FROM gene WHERE local_id IN ({q}) AND feature_type IN ({marks})",
+            [*chunk, *types],
+        ):
+            keep.add(int(r[0]))
+    return keep
+
+
+def list_feature_types(conn: sqlite3.Connection, annotation_id: str) -> dict:
+    """The feature types of one annotation's gene table, with how many rows each has."""
+    _ = annotation_id
+    rows = conn.execute(
+        "SELECT feature_type, COUNT(*) AS n FROM gene GROUP BY feature_type ORDER BY n DESC, feature_type"
+    ).fetchall()
+    results = [{"feature_type": str(r["feature_type"]), "count": int(r["n"])} for r in rows]
+    return page_envelope(total=len(results), limit=len(results), offset=0, results=results)
+
+
 def _prefix_range(stem: str) -> tuple[str, str]:
     """Bounds of the accessions starting with ``stem`` (a range scan on ``xref_resolve``)."""
     return stem, stem + "\U0010ffff"
 
 
 def _prefix_page(
-    conn: sqlite3.Connection, stem: str, limit: int, offset: int
+    conn: sqlite3.Connection, stem: str, limit: int, offset: int, types: list[str] | None = None
 ) -> tuple[int, list[int]]:
     """
     ``(total, page_ids)``: genes with a symbol/alias starting with ``stem``.
@@ -576,20 +615,24 @@ def _prefix_page(
     id set in memory.
     """
     lo, hi = _prefix_range(stem)
+    only, extra = "", []
+    if types:
+        only = f" AND local_id IN (SELECT local_id FROM gene WHERE feature_type IN ({','.join('?' for _ in types)}))"
+        extra = list(types)
     total = int(
         conn.execute(
-            f"SELECT COUNT(*) FROM (SELECT DISTINCT local_id FROM gene_xref WHERE {_PREFIX_SQL})",
-            (lo, hi),
+            f"SELECT COUNT(*) FROM (SELECT DISTINCT local_id FROM gene_xref WHERE {_PREFIX_SQL}{only})",
+            (lo, hi, *extra),
         ).fetchone()[0]
     )
     rows = conn.execute(
         f"""
         SELECT DISTINCT local_id FROM gene_xref
-        WHERE {_PREFIX_SQL}
+        WHERE {_PREFIX_SQL}{only}
         ORDER BY local_id ASC
         LIMIT ? OFFSET ?
         """,
-        (lo, hi, limit, offset),
+        (lo, hi, *extra, limit, offset),
     ).fetchall()
     return total, [int(r[0]) for r in rows]
 
@@ -627,6 +670,7 @@ def list_annotation_genes(
     curies: str | Sequence[str] | None = None,
     prefix: str | None = None,
     match: str | None = MATCH_ANY,
+    feature_type: str | Sequence[str] | None = None,
     limit: int = DEFAULT_LIMIT,
     offset: int = 0,
     max_names: int = MAX_NAMES_GET,
@@ -641,6 +685,8 @@ def list_annotation_genes(
     Optional ``prefix``: one stem (no ``*``, at least ``MIN_PREFIX_LEN`` characters); genes with a
     symbol or alias starting with it. Each ``matches`` entry is a name that starts with the stem.
     ``names``, ``curies`` and ``prefix`` are mutually exclusive.
+    Optional ``feature_type``: only rows of these feature types (``gene,pseudogene``); it combines
+    with any of the three and with none, and ``total`` counts the filtered rows.
     When any filter is set, each gene card includes ``matches``.
     """
     # annotation_id is path context only; not echoed in the payload.
@@ -648,6 +694,7 @@ def list_annotation_genes(
     limit = clamp_limit(limit)
     offset = clamp_offset(offset)
     match_mode = parse_match(match)
+    types = parse_feature_types(feature_type)
 
     if names is not None and curies is not None:
         raise QueryError(
@@ -669,7 +716,7 @@ def list_annotation_genes(
 
     if prefix is not None:
         stem = parse_prefix_query(prefix)
-        total, page_ids = _prefix_page(conn, stem, limit, offset)
+        total, page_ids = _prefix_page(conn, stem, limit, offset, types)
         if not page_ids:
             return page_envelope(total=total, limit=limit, offset=offset, results=[])
         placeholders = ",".join("?" for _ in page_ids)
@@ -705,6 +752,11 @@ def list_annotation_genes(
         if not local_ids:
             return empty
 
+    if local_ids is not None and types:
+        local_ids = _of_types(conn, local_ids, types)
+        if not local_ids:
+            return empty
+
     if local_ids is not None:
         # The filter can match thousands of genes (a common alias or xref), more than SQLite binds
         # in one statement: page over the sorted ids here and read only this page's rows.
@@ -724,15 +776,20 @@ def list_annotation_genes(
                 page_ids,
             ).fetchall()
     else:
-        total = int(conn.execute("SELECT COUNT(*) FROM gene").fetchone()[0])
+        where, args = "", []
+        if types:
+            where = f"WHERE feature_type IN ({','.join('?' for _ in types)})"
+            args = list(types)
+        total = int(conn.execute(f"SELECT COUNT(*) FROM gene {where}", args).fetchone()[0])
         rows = conn.execute(
             f"""
             SELECT {_GENE_COLS}
             FROM gene
+            {where}
             ORDER BY local_id ASC
             LIMIT ? OFFSET ?
             """,
-            (limit, offset),
+            (*args, limit, offset),
         ).fetchall()
 
     results = [_gene_card(row, annotation_id) for row in rows]

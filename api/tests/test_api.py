@@ -507,3 +507,25 @@ def test_a_name_shared_by_more_genes_than_sqlite_can_bind_still_pages(client, co
                       params={"names": "bigname", "limit": 200, "offset": 10_000}).json()
     assert last["total"] == n and len(last["results"]) == 200
     assert last["results"][0]["matches"][0]["name"] == "bigname"
+
+
+def test_genes_feature_type_filter_and_summary(client: TestClient) -> None:
+    base = "/annotations/ann-human"
+    types = client.get(f"{base}/feature-types").json()
+    by_type = {t["feature_type"]: t["count"] for t in types["results"]}
+    whole = client.get(f"{base}/genes", params={"limit": 200}).json()
+    assert sum(by_type.values()) == whole["total"]
+    kind = next(iter(by_type))
+    only = client.get(f"{base}/genes", params={"feature_type": kind, "limit": 200}).json()
+    assert only["total"] == by_type[kind]
+    assert {g["feature_type"] for g in only["results"]} == {kind}
+    # Names and prefix keep their own matching and gain the type filter.
+    name = whole["results"][0]["primary_name"]
+    if name:
+        hit = client.get(f"{base}/genes", params={"names": name, "feature_type": kind}).json()
+        assert all(g["feature_type"] == kind for g in hit["results"])
+        stem = client.get(f"{base}/genes", params={"prefix": name[:3], "feature_type": kind}).json()
+        assert all(g["feature_type"] == kind for g in stem["results"])
+    none = client.get(f"{base}/genes", params={"feature_type": "no_such_type"}).json()
+    assert none["total"] == 0 and none["results"] == []
+    assert client.get(f"{base}/genes", params={"feature_type": " , "}).status_code == 422

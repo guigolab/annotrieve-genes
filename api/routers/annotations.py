@@ -19,6 +19,7 @@ from services.annotations import (
     get_gene,
     list_annotation_genes,
     list_annotation_namespaces,
+    list_feature_types,
     list_gene_xrefs,
     list_namespace_accessions,
     resolve_path_namespace,
@@ -147,6 +148,14 @@ def get_annotation_genes(
         ),
     ),
     match: str = Query(MATCH_ANY, description=_MATCH_DESC),
+    feature_type: str | None = Query(
+        None,
+        description=(
+            "Comma-separated feature types to keep, such as `gene,pseudogene`; the annotation's "
+            "types are listed at `/annotations/{id}/feature-types`. Rows of other types "
+            "(alignment records like `cDNA_match`, for one) are left out of the list and its total."
+        ),
+    ),
     limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
     offset: int = Query(0, ge=0, le=MAX_OFFSET),
     cursor: str | None = Query(
@@ -167,6 +176,7 @@ def get_annotation_genes(
                 curies=curies,
                 prefix=prefix,
                 match=match,
+                feature_type=feature_type,
                 limit=limit,
                 offset=offset,
             )
@@ -177,6 +187,20 @@ def get_annotation_genes(
                 status_code=422,
                 detail=error_detail("invalid_offset", str(exc)),
             ) from exc
+    finally:
+        conn.close()
+
+
+@router.get("/annotations/{annotation_id}/feature-types")
+def get_annotation_feature_types(annotation_id: str):
+    """Feature types in this annotation's gene list, with the number of rows of each.
+
+    Use it to see what `/genes` holds beyond genes (alignment records such as `cDNA_match`), and
+    pass the ones you want as `feature_type`. Never paged.
+    """
+    conn = annotation_shard(annotation_id)
+    try:
+        return list_feature_types(conn, annotation_id)
     finally:
         conn.close()
 
