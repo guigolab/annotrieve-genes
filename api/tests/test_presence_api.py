@@ -164,7 +164,7 @@ def test_api_decoder_matches_the_builders_codec(ords, max_ord) -> None:
 def test_sources_filter_and_facets(presence_client) -> None:
     client, _ = presence_client
     plain = client.get("/hits", params={"names": "tp53"}).json()
-    assert plain["facets"] == {"source": {"Ensembl": 1, "GenBank": 0, "RefSeq": 2, "CommunityRegistry": 0}}
+    assert plain["facets"] == {"source": {"Ensembl": 1, "GenBank": 0, "RefSeq": 2}}
     refseq = client.get("/hits", params={"names": "tp53", "sources": "refseq"}).json()
     assert {r[0] for r in refseq["rows"]} == {"ann-human", "ann-mouse"}
     assert refseq["source_filter"] == ["RefSeq"]

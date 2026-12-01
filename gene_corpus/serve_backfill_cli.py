@@ -373,13 +373,13 @@ def _cmd_missing(args) -> int:
     by_db: Counter = Counter()
     ids: list[str] = []
     n_community = n_unknown = 0
-    for aid, database, source_url in conn.execute(
-        "SELECT c.annotation_id, c.database, c.source_url FROM catalogue c WHERE NOT EXISTS "
+    for aid, database in conn.execute(
+        "SELECT c.annotation_id, c.database FROM catalogue c WHERE NOT EXISTS "
         "(SELECT 1 FROM annotation a WHERE a.annotation_id = c.annotation_id) "
         "ORDER BY c.annotation_id"
     ):
         by_db[database or "(empty)"] += 1
-        skip = classify_source(database, source_url=source_url)
+        skip = classify_source(database)
         if skip is None:
             ids.append(aid)
         elif skip == STATUS_SKIPPED_COMMUNITY:

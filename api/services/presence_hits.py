@@ -51,8 +51,7 @@ def parse_shape(value: str | None) -> str:
 
 
 def parse_sources(value) -> list[int]:
-    """Source codes from a CSV string or a list of names (Ensembl, GenBank, RefSeq,
-    CommunityRegistry); [] = all."""
+    """Source codes from a CSV string or a list of names (Ensembl, GenBank, RefSeq); [] = all."""
     if value is None:
         return []
     items = value.split(",") if isinstance(value, str) else list(value)
@@ -65,7 +64,7 @@ def parse_sources(value) -> list[int]:
             continue
         if key not in SOURCE_NAME_TO_CODE:
             raise QueryError(
-                f"unknown source {item.strip()!r}; use Ensembl, GenBank, RefSeq or CommunityRegistry",
+                f"unknown source {item.strip()!r}; use Ensembl, GenBank or RefSeq",
                 code="invalid_source", value=item.strip(), allowed=sorted(SOURCES_LEGEND.values()))
         code = SOURCE_NAME_TO_CODE[key]
         if code not in codes:
@@ -424,7 +423,7 @@ def list_names_by_prefix_presence(
     sources=None,
     loci=None,
 ) -> dict:
-    """Prefix discovery. ``sources`` limits the counted annotations (Ensembl/GenBank/RefSeq/CommunityRegistry);
+    """Prefix discovery. ``sources`` limits the counted annotations (Ensembl/GenBank/RefSeq);
     ``loci`` (a loci.sqlite connection) adds ``n_loci`` per name: gene rows in the same scope, symbol
     rows only unless alias=include (None when the loci index is not available)."""
     mode = parse_alias_mode(alias)

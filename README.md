@@ -66,7 +66,7 @@ Paths bow are relative to the base URL.
 | `exclude_taxids` | Optional; drop annotations whose lineage includes any listed taxid. Cap **50**.                                         |
 
 
-`sources` (Ensembl, GenBank, RefSeq, CommunityRegistry; comma-separated) counts only those annotations. With the loci index published each result also has `n_loci` (gene rows in the same scope; symbol rows only unless `alias=include`), so a client can warn before a large `/loci` export; without it the field is absent. More than **500** distinct names → `422 prefix_too_broad`. No pagination (bounded by that expand cap). Results ordered by `n_annotations` desc, then `name`. Categories (first-match-wins): `pseudogene`, `numbered`, `homeolog`, `predicted`, `exact`, `other`.
+`sources` (Ensembl, GenBank, RefSeq; comma-separated) counts only those annotations. With the loci index published each result also has `n_loci` (gene rows in the same scope; symbol rows only unless `alias=include`), so a client can warn before a large `/loci` export; without it the field is absent. More than **500** distinct names → `422 prefix_too_broad`. No pagination (bounded by that expand cap). Results ordered by `n_annotations` desc, then `name`. Categories (first-match-wins): `pseudogene`, `numbered`, `homeolog`, `predicted`, `exact`, `other`.
 
 ```http
 GET /names?prefix=seleno&include_taxids=7742
@@ -108,7 +108,7 @@ POST /hits
     {"input": "SELENOP", "name": "selenop", "namespaces": ["symbol"], "n_hits": 1},
     {"input": "TP53", "name": "tp53", "namespaces": ["symbol"], "n_hits": 1}
   ],
-  "sources": {"1": {"label": "Ensembl"}, "2": {"label": "GenBank"}, "3": {"label": "RefSeq"}, "4": {"label": "CommunityRegistry"}},
+  "sources": {"1": {"label": "Ensembl"}, "2": {"label": "GenBank"}, "3": {"label": "RefSeq"}},
   "include_taxids": [7742],
   "exclude_taxids": [],
   "total": 2,
@@ -323,19 +323,6 @@ To publish only when all three files are ready, stage instead: `build --no-publi
 
 `serve_build status` shows the manifest counts and `serve_build missing` lists catalogue annotations without a shard. Every command streams its input and keeps memory small (see `CLAUDE.md`); older `v<data_version>` directories stay in place until you remove them (`tools/free_disk.py`).
 
-### TOGA2 annotations (CommunityRegistry)
-
-Annotrieve's CommunityRegistry annotations are TOGA2 ortholog projections from the Hiller Lab. Each one projects genes from one or more reference species (`hg38`, `HLgalGal7`, ...) onto the target genome. They are indexed as source 4, `CommunityRegistry`, with the `toga2` profile (`gene_corpus/profiles/toga2.py`). Only CommunityRegistry annotations whose source URL is a TOGA2 release use it; any other community project is skipped until it has its own rules.
-
-TOGA2 files differ from the other sources in four ways, and the profile handles each:
-
-- **Commas inside IDs.** IDs like `hg38.ENST00000358789.8#KLK10#8935,4698$2` contain raw commas, where GFF3 expects `%2C`. A `Parent` value with a comma is always one whole ID, never a list: in 12 files, every one of over 400,000 such values was. So `ID` and `Parent` are read as single values. The API does the same when it reads a GFF window (a whole `Parent` value that is an ID in the window is one parent), and escapes these commas as `%2C` in the lines it hands to gffread, which would split them otherwise.
-- **No `Name` attribute.** The gene symbol is the second `#` field of each transcript ID. An Ensembl gene id found there goes to the `ensembl` namespace instead. A gene's display name comes from its own ID (`HLtaeGut5.GPA33` gives `GPA33`) or, when that is only an accession, from its first transcript.
-- **Gene classes.** Gene IDs carry TOGA's class as a prefix. Intact genes (no prefix) and `paralog_` genes are indexed. `lost_`, `missing_` and `retro_` genes are not, because the species does not have a working copy of them.
-- **Several references.** One real gene is often projected from two or three references to the same place. Genes that share a symbol on the same contig and strand and overlap are merged at harvest into one gene with the outer span and all the xrefs.
-
-A TOGA2 annotation typically has 15,000 to 60,000 named genes, far more than most other annotations. In a sample of 20, the median was 18,000 loci rows each. The 2,055 TOGA2 annotations add about 50 million rows to `loci.sqlite`. TOGA2 transcripts can be fragments of the reference transcript, split across contigs (ids ending in `$1`, `$2`), so a CDS download need not start with ATG or be a multiple of 3.
-
 ### Weekly sync with Annotrieve
 
 `gene_corpus.sync` keeps the index a mirror of what Annotrieve serves. The `annotrieve-xrefs-sync` service in `docker-compose.yml` runs it every Monday at 01:00 Europe/Madrid, after Annotrieve's weekly import (Saturday 00:00) and its record and file updates (Sunday 03:00 and 04:00). It uses the API's image and the same paths as the API container:
@@ -353,7 +340,7 @@ The service runs `python -m gene_corpus.sync --weekly`. That is a loop that star
 One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`; a second run exits 75):
 
 1. **catalogue**: fetch the annotation report (kept as `serve/sync/report.tsv`) and load it. The report wins for metadata. Added, removed and changed annotations are counted against last week's report.
-2. **harvest**: catalogue annotations from Ensembl, GenBank, RefSeq or a TOGA2 release of the CommunityRegistry whose shard file is missing. That covers new ones, ones that come back, and lost shards. A failure is logged, the run continues, and the id is tried again next week.
+2. **harvest**: catalogue annotations from Ensembl, GenBank or RefSeq whose shard file is missing. That covers new ones, ones that come back, and lost shards. A failure is logged, the run continues, and the id is tried again next week.
 3. **sidecars**: only the shards that need one, meaning those harvested in this run, those registered but not indexed (pending or failed, retried), and indexed ones whose sidecar file is missing. Shards never change after harvest, so the others are not re-read. After a manual `harvest --force`, run `sidecars` by hand.
 4. **absence**: per annotation, count the syncs in a row that did not find it in the catalogue.
 5. **predict**: compute the `data_version` of the inputs. If it equals the published one, the outcome is `unchanged` and nothing is built.

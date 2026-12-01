@@ -29,7 +29,7 @@ SCHEMA_VERSION = 2
 PAGE_SIZE = 16384
 
 # Must match api/helpers/source_codes.py (1/2/3, else 0).
-_SOURCE_CODES = {"ensembl": 1, "genbank": 2, "refseq": 3, "communityregistry": 4}
+_SOURCE_CODES = {"ensembl": 1, "genbank": 2, "refseq": 3}
 
 _OUT_SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);

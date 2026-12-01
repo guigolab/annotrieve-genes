@@ -264,12 +264,6 @@ def parse_fasta_records(
                 token = text.split()[0] if text else ""
                 tid = token.split("|")[0]
                 header = header_for_id.get(tid)
-                if header is None and "%2C" in tid:
-                    # IDs with commas were escaped for gffread (gff_slice._escape_id).
-                    original = tid.replace("%2C", ",")
-                    header = header_for_id.get(original)
-                    if header is not None:
-                        tid = original
                 if header is None and token != tid:
                     header = header_for_id.get(token)
                     if header is not None:

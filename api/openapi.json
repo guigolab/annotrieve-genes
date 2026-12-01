@@ -397,7 +397,7 @@
                 "type": "null"
               }
             ],
-            "description": "Ensembl, GenBank, RefSeq and/or CommunityRegistry; omit for all",
+            "description": "Ensembl, GenBank and/or RefSeq; omit for all",
             "title": "Sources"
           },
           "terms": {
@@ -1398,7 +1398,7 @@
             }
           },
           {
-            "description": "Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry",
+            "description": "Comma-separated Ensembl, GenBank, RefSeq",
             "in": "query",
             "name": "sources",
             "required": false,
@@ -1411,7 +1411,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry",
+              "description": "Comma-separated Ensembl, GenBank, RefSeq",
               "title": "Sources"
             }
           },
@@ -2038,7 +2038,7 @@
             }
           },
           {
-            "description": "Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry; omit for all",
+            "description": "Comma-separated Ensembl, GenBank, RefSeq; omit for all",
             "in": "query",
             "name": "sources",
             "required": false,
@@ -2051,7 +2051,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry; omit for all",
+              "description": "Comma-separated Ensembl, GenBank, RefSeq; omit for all",
               "title": "Sources"
             }
           },
@@ -2252,7 +2252,7 @@
             }
           },
           {
-            "description": "Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry; omit for all",
+            "description": "Comma-separated Ensembl, GenBank, RefSeq; omit for all",
             "in": "query",
             "name": "sources",
             "required": false,
@@ -2265,7 +2265,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry; omit for all",
+              "description": "Comma-separated Ensembl, GenBank, RefSeq; omit for all",
               "title": "Sources"
             }
           },
@@ -2483,7 +2483,7 @@
             }
           },
           {
-            "description": "Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry; counts only those annotations",
+            "description": "Comma-separated Ensembl, GenBank, RefSeq; counts only those annotations",
             "in": "query",
             "name": "sources",
             "required": false,
@@ -2496,7 +2496,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry; counts only those annotations",
+              "description": "Comma-separated Ensembl, GenBank, RefSeq; counts only those annotations",
               "title": "Sources"
             }
           }

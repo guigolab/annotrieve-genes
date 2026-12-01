@@ -53,7 +53,7 @@ def get_names(
         ),
     ),
     sources: str | None = Query(
-        None, description="Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry; counts only those annotations"),
+        None, description="Comma-separated Ensembl, GenBank, RefSeq; counts only those annotations"),
 ):
     """
     Prefix discovery for building an exact gene-name set.

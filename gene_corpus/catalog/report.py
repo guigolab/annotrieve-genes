@@ -26,11 +26,10 @@ DEFAULT_API_BASE = "https://genome.crg.es/annotrieve/api/v0"
 # Extended columns only (defaults always present on the report).
 REPORT_SELECTED_FIELDS = "attribute_keys,feature_types,root_type_counts,has_cds"
 
-# Databases the harvest reads. CommunityRegistry rows are read too, but only TOGA2 ones get a
-# profile (gene_corpus.resolve); any other community project is skipped there.
+# Databases included in the gene_corpus dry-run (TOGA2 deferred).
 # Client filter is casefolded; API filter uses title-case labels as stored.
-ALLOWED_DATABASES: frozenset[str] = frozenset({"ensembl", "genbank", "refseq", "communityregistry"})
-API_DB_SOURCES: tuple[str, ...] = ("Ensembl", "GenBank", "RefSeq", "CommunityRegistry")
+ALLOWED_DATABASES: frozenset[str] = frozenset({"ensembl", "genbank", "refseq"})
+API_DB_SOURCES: tuple[str, ...] = ("Ensembl", "GenBank", "RefSeq")
 
 
 @dataclass(frozen=True)
@@ -68,7 +67,7 @@ def download_annotation_report(
     """
     POST the report TSV to dest.
 
-    Always filters ``db_sources`` to Ensembl/GenBank/RefSeq/CommunityRegistry. When
+    Always filters ``db_sources`` to Ensembl/GenBank/RefSeq. When
     ``annotation_ids`` is set, also sends ``md5_checksums`` (API name for
     annotation_id__in). ``selected_fields`` defaults to
     ``REPORT_SELECTED_FIELDS`` (extended harvest columns).

@@ -6,7 +6,7 @@ Independent of server.helpers.gene_search.gating — uses gene_corpus profiles.
 from __future__ import annotations
 
 from gene_corpus.catalog.models import ParseGate
-from gene_corpus.profiles import ensembl, genbank, refseq, toga2
+from gene_corpus.profiles import ensembl, genbank, refseq
 
 # Sequence landmarks are not gene loci (same idea as parquet/window.py).
 DNA_LANDMARKS: frozenset[str] = frozenset(
@@ -26,13 +26,10 @@ DNA_LANDMARKS: frozenset[str] = frozenset(
     }
 )
 
-# Same set as gene_corpus.profiles.MODULES (imported as submodules here: this module loads
-# while the profiles package itself is still initialising).
 _PROFILE_MODULES = {
     "ensembl": ensembl,
     "genbank": genbank,
     "refseq": refseq,
-    "toga2": toga2,
 }
 
 

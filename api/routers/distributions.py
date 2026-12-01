@@ -173,7 +173,7 @@ def get_distribution_points(
     taxid: int = Path(..., ge=1, description="NCBI taxid of the clade"),
     name: str = Query(..., description="One exact gene name"),
     alias: str = Query("suggest", description="off | suggest | include; off drops alias-only genes"),
-    sources: str | None = Query(None, description="Comma-separated Ensembl, GenBank, RefSeq, CommunityRegistry"),
+    sources: str | None = Query(None, description="Comma-separated Ensembl, GenBank, RefSeq"),
     annotation_ids: str | None = Query(None, description="Restrict to these annotation ids"),
 ):
     """One row per annotation under ``taxid`` that has the gene: ``[annotation_id, taxid, length,

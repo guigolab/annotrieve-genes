@@ -167,45 +167,12 @@ def _format_line(
 
 
 def load_features_from_lines(lines: list[str]) -> list[GffFeature]:
-    """
-    Parse a window's lines. A ``Parent`` value with commas is normally a list, but some
-    sources (TOGA2) put raw commas inside one ID (``...#KLK10#8935,4698$2``): when the
-    whole value is the ID of a feature in the window, it is that one parent.
-    """
     features: list[GffFeature] = []
     for line in lines:
         feat = parse_gff_line(line)
         if feat is not None:
             features.append(feat)
-    if any("," in f.feature_id for f in features):
-        ids = {f.feature_id for f in features if f.feature_id}
-        for f in features:
-            raw = (f.attrs.get("Parent") or f.attrs.get("parent") or "").strip()
-            if "," in raw and raw in ids:
-                f.parents = [raw]
     return features
-
-
-def _escape_id(value: str) -> str:
-    """A single ID for gffread, which splits ID/Parent values on commas."""
-    return value.replace(",", "%2C")
-
-
-def _gffread_line(feat: GffFeature) -> str:
-    """``feat.raw_line``, or with commas inside its ID / parent IDs escaped (gffread splits them)."""
-    if "," not in feat.feature_id and not any("," in p for p in feat.parents):
-        return feat.raw_line
-    parts: list[str] = []
-    for part in feat.attributes_raw.strip().split(";"):
-        key, sep, _value = part.partition("=")
-        name = key.strip()
-        if sep and name in ("ID", "Id", "id") and feat.feature_id:
-            part = f"{name}={_escape_id(feat.feature_id)}"
-        elif sep and name in ("Parent", "parent") and feat.parents:
-            part = f"{name}={','.join(_escape_id(p) for p in feat.parents)}"
-        parts.append(part)
-    return _format_line(feat, seqid=feat.seqid, start=feat.start, end=feat.end,
-                        attrs_raw=";".join(parts))
 
 
 def resolve_transcripts(
@@ -274,7 +241,7 @@ def _normal_transcript(
         if transcript_id in c.parents and not _is_structural(c.type) and c is not tx
     ]
     strand = (tx.strand or "").strip()
-    lines = [_gffread_line(tx), *[_gffread_line(p) for p in parts], *[_gffread_line(e) for e in extras]]
+    lines = [tx.raw_line, *[p.raw_line for p in parts], *[e.raw_line for e in extras]]
     return TranscriptModel(
         transcript_id=transcript_id,
         seqid=tx.seqid,
@@ -310,15 +277,14 @@ def _synthetic_transcript(
     # Synthesize an mRNA line so gffread sees a normal transcript.
     # Gene feature itself is omitted from the output; Parent points at it
     # when present so the hierarchy stays GFF3-valid.
-    safe_id = _escape_id(source_gene_id)
     if gene is not None:
         attrs = _rewrite_attributes(
-            {"ID": safe_id},
-            set_id=safe_id,
-            set_parents=[safe_id],
+            {"ID": source_gene_id},
+            set_id=source_gene_id,
+            set_parents=[source_gene_id],
         )
     else:
-        attrs = f"ID={safe_id}"
+        attrs = f"ID={source_gene_id}"
     template = gene or direct[0]
     mrna_line = _format_line(
         template,
@@ -333,8 +299,8 @@ def _synthetic_transcript(
     for child in direct:
         # Re-parent structural features onto the synthetic transcript id.
         new_attrs = _rewrite_attributes(
-            {k: (_escape_id(v) if k in ("ID", "Id", "id") else v) for k, v in child.attrs.items()},
-            set_parents=[safe_id],
+            child.attrs,
+            set_parents=[source_gene_id],
         )
         child_lines.append(
             _format_line(
