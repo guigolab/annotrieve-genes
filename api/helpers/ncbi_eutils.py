@@ -334,6 +334,11 @@ class NcbiEutilsClient:
         return self._bucket.interval
 
     @property
+    def spends_users_key(self) -> bool:
+        """Made by :meth:`with_key`."""
+        return not self._owns_http
+
+    @property
     def has_api_key(self) -> bool:
         return self._api_key is not None
 

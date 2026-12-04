@@ -280,3 +280,55 @@ def test_a_download_that_starts_while_its_position_is_read_is_not_an_error(keyed
 
     monkeypatch.setattr(seq_results, "entries", started_meanwhile)
     assert seq_results.queue_position(rid) == 1
+
+
+@pytest.mark.parametrize("stopper", ["cancel", "stop"])
+def test_a_cancel_or_stop_does_not_wait_for_the_rest_of_the_batch(tmp_path, stopper):
+    from services.seq_export import _fetch_windows
+    sent = []
+
+    def handler(request):
+        sent.append(1)
+        time.sleep(0.02)
+        return httpx.Response(200, text=">x\nACGT\n")
+
+    client = NcbiEutilsClient(rate_per_sec=1000, cache_mb=0, transport=httpx.MockTransport(handler))
+
+    class Stop(Exception):
+        pass
+
+    def check():
+        raise Stop()
+
+    windows = [GenomicWindow(f"NC_{i}.1", 1, 4) for i in range(60)]
+    with pytest.raises(Stop):
+        _fetch_windows(windows, time.monotonic() + 30, client, 2, check)
+    assert len(sent) < 10
+    client.close()
+
+
+def test_a_cancelled_running_download_stops_between_fetches(keyed):
+    client, ncbi, _ = keyed
+    stop_runner()
+    rid = post(client, TP53).json()["id"]
+    ncbi.hold.clear()
+    runner = threading.Thread(target=run_pending_once)
+    runner.start()
+    wait_for(lambda: ncbi.active > 0)
+    assert client.delete(f"/downloads/{rid}").status_code == 204
+    ncbi.hold.set()
+    runner.join(20)
+    assert not runner.is_alive() and client.get(f"/downloads/{rid}").status_code == 404
+
+
+def test_a_refused_service_key_is_not_blamed_on_the_user(keyed, monkeypatch):
+    client, ncbi, _ = keyed
+    stop_runner()
+    monkeypatch.setattr(settings_mod.settings, "NCBI_API_KEY", KEY_B)
+    reset_ncbi_client(NcbiEutilsClient(rate_per_sec=1000, cache_mb=0,
+                                       transport=httpx.MockTransport(ncbi)))
+    ncbi.refuse.add(KEY_B)
+    rid = post(client, TP53).json()["id"]
+    run_pending_once()
+    st = client.get(f"/downloads/{rid}").json()
+    assert st["error"]["code"] == "ncbi_unavailable" and KEY_B not in str(st)

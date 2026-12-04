@@ -50,6 +50,8 @@ _STATUS_BY_REASON = {
 # (locus_ref, gene or None, reason if the gene could not even be looked up)
 Item = tuple[str, "Gene | None", str]
 Progress = Callable[[int, "int | None", Counter], None]
+#: Raises to end the export (cancelled, worker stopping); called between genes and between fetches.
+Check = Callable[[], None]
 
 
 @dataclass
@@ -82,7 +84,7 @@ def _fatal(reason: str, message: str, locus_ref: str, **extra) -> SeqError:
 
 
 def _fetch_windows(windows: list[GenomicWindow], deadline: float, client: NcbiEutilsClient,
-                   threads: int) -> tuple[dict[GenomicWindow, CoalescedWindow],
+                   threads: int, check: Check) -> tuple[dict[GenomicWindow, CoalescedWindow],
                               dict[tuple[str, int, int], "str | NcbiError"]]:
     coalesced = coalesce_windows(
         windows, gap_bp=int(settings.SEQUENCES_COALESCE_GAP_BP),
@@ -99,15 +101,23 @@ def _fetch_windows(windows: list[GenomicWindow], deadline: float, client: NcbiEu
 
     fetched: dict[tuple[str, int, int], str | NcbiError] = {}
     workers = min(max(1, len(coalesced)), max(1, threads))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         for key, value in pool.map(one, coalesced):
+            check()
             if time.monotonic() > deadline:
                 raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
                                status=504)
             if isinstance(value, NcbiError) and value.code == "ncbi_api_key_rejected":
                 # Every other request would be refused too: the download stops here.
-                raise SeqError(value.code, str(value), status=value.status)
+                if client.spends_users_key:
+                    raise SeqError(value.code, str(value), status=value.status)
+                raise SeqError("ncbi_unavailable", "NCBI refused the service's own API key; "
+                               "this is a fault on our side", status=503)
             fetched[key] = value
+    finally:
+        # On a stop, a cancel or an error the requests not yet sent are dropped, not waited for.
+        pool.shutdown(wait=True, cancel_futures=True)
     return parent, fetched
 
 
@@ -294,7 +304,7 @@ def _row(*cols) -> str:
 def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                total: int | None = None, progress: Progress | None = None,
                deadline: float | None = None, client: NcbiEutilsClient | None = None,
-               fetch_threads: int | None = None) -> ExportResult:
+               fetch_threads: int | None = None, check: Check | None = None) -> ExportResult:
     """
     Three stages per batch of genes: *prepare* (resolve in the GFFs, fetch NCBI windows), *process*
     (gffread, a few groups at a time) and *write* (in request order). Prepare of batch k+1 runs in a
@@ -309,12 +319,13 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
     with shared.running():
         return _run_export(req, items, out_dir=out_dir, total=total, progress=progress,
                            deadline=deadline, client=client or get_ncbi_client(),
-                           fetch_threads=fetch_threads or int(settings.NCBI_WORKERS))
+                           fetch_threads=fetch_threads or int(settings.NCBI_WORKERS),
+                           check=check or (lambda: None))
 
 
 def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total: int | None,
                 progress: Progress | None, deadline: float | None, client: NcbiEutilsClient,
-                fetch_threads: int) -> ExportResult:
+                fetch_threads: int, check: Check) -> ExportResult:
     deadline = deadline if deadline is not None else (time.monotonic() + float(settings.SEQUENCES_DEADLINE_S))
     out_dir.mkdir(parents=True, exist_ok=True)
     n_resolvers = max(1, int(settings.SEQUENCES_RESOLVE_WORKERS))
@@ -359,6 +370,7 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
                 try:
                     for i in sorted(buckets[k], key=lambda i: (batch[i][1].ord, i)):
                         ref, gene, _reason = batch[i]
+                        check()
                         res = resolvers[k].resolve(gene)
                         slots[i] = (ref, gene, res, res.reason, res.message)
                 finally:
@@ -376,7 +388,7 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
         parent, fetched = ({}, {})
         if ok:
             parent, fetched = _fetch_windows([r.window for r in ok], deadline, client,
-                                             fetch_threads)
+                                             fetch_threads, check)
         return _Prepared(slots, parent, fetched)
 
     try:

@@ -127,8 +127,7 @@ def claim(rid: str) -> dict | None:
 def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None = None) -> None:
     """Run one queued download to the end; its status tells how it went.
 
-    With ``interruptible`` a stop request (:func:`stop_runner`) ends the run at the next progress
-    report and puts the download back in the queue. ``claimed`` is what :func:`claim` returned.
+    With ``interruptible`` a stop request (:func:`stop_runner`) ends the run within a few requests and puts the download back in the queue. ``claimed`` is what :func:`claim` returned.
     """
     first = claimed if claimed is not None else claim(rid)
     if first is None:
@@ -154,16 +153,19 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
             src = Source(req)
             total = (read_status(rid) or {}).get("total")
 
-            def progress(done: int, total_: int | None, counts: Counter) -> None:
+            def check() -> None:
                 if (d / "cancel").exists():
                     raise Cancelled()
                 if interruptible and _stop.is_set():
                     raise Interrupted()
+
+            def progress(done: int, total_: int | None, counts: Counter) -> None:
+                check()
                 write_status(rid, state="running", done=done, total=total_ or total,
                              n_ok=counts.get("ok", 0), n_skipped=counts.get("skipped", 0))
 
             result = run_export(req, src.items(), out_dir=d, total=total, progress=progress,
-                                client=client, fetch_threads=threads)
+                                client=client, fetch_threads=threads, check=check)
             data_version = src.data_version
         finally:
             if src is not None:

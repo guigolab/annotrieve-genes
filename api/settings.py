@@ -109,7 +109,7 @@ class Settings:
     SEQUENCES_PLAN_MAX_INFLIGHT: int = _env_int("SEQUENCES_PLAN_MAX_INFLIGHT", 3)
     # A batch ends at this many genes or this many base pairs of genes, whichever comes first
     # (a download holds two batches of fetched sequence).
-    SEQUENCES_BATCH_GENES: int = _env_int("SEQUENCES_BATCH_GENES", 100)
+    SEQUENCES_BATCH_GENES: int = _env_int("SEQUENCES_BATCH_GENES", 50)
     SEQUENCES_BATCH_BP: int = _env_int("SEQUENCES_BATCH_BP", 8_000_000)
     # Shared by ALL running downloads: GFF resolving (one open index each, up to
     # SEQUENCES_MAX_INDEX_MB) and gffread children (up to GFFREAD_MAX_DATA_MB each). Worst case in
