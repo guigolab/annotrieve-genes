@@ -265,3 +265,18 @@ def test_the_browser_may_send_the_key_header(keyed):
         "Origin": "https://example.org", "Access-Control-Request-Method": "POST",
         "Access-Control-Request-Headers": HEADER})
     assert r.status_code == 200 and HEADER.lower() in r.headers["access-control-allow-headers"].lower()
+
+
+def test_a_download_that_starts_while_its_position_is_read_is_not_an_error(keyed, monkeypatch):
+    from services import seq_results
+    client, _ncbi, _ = keyed
+    stop_runner()
+    rid = post(client, TP53).json()["id"]
+    real = seq_results.entries
+
+    def started_meanwhile():
+        seq_results.write_status(rid, state="running")
+        return real()
+
+    monkeypatch.setattr(seq_results, "entries", started_meanwhile)
+    assert seq_results.queue_position(rid) == 1

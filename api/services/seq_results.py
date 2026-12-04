@@ -209,9 +209,10 @@ def queue_position(result_id: str) -> int | None:
     if not me or me.get("state") != "queued":
         return None
     usage = _usage_cache()
-    queued = [(_pick_key(st, d.name, usage), d.name) for d, st in entries()
-              if st and st.get("state") == "queued" and lane_of(st) == lane_of(me)]
-    return sorted(queued).index((_pick_key(me, result_id, usage), result_id)) + 1
+    mine = (_pick_key(me, result_id, usage), result_id)
+    # Counted, not looked up: the runner may start this download while the others are being read.
+    return 1 + sum((_pick_key(st, d.name, usage), d.name) < mine for d, st in entries()
+                   if st and st.get("state") == "queued" and lane_of(st) == lane_of(me))
 
 
 @contextmanager
