@@ -79,7 +79,15 @@ class Settings:
     NCBI_API_KEY: str = os.getenv("NCBI_API_KEY", "")
     NCBI_EMAIL: str = os.getenv("NCBI_EMAIL", "annotrieve-xrefs@crg.eu")
     NCBI_TOOL: str = os.getenv("NCBI_TOOL", "annotrieve-xrefs")
-    NCBI_WORKERS: int = _env_int("NCBI_WORKERS", 2)
+    # Fetch threads of one download. One request takes about half a second, so using a rate of R/s
+    # needs about R/2 threads.
+    NCBI_WORKERS: int = _env_int("NCBI_WORKERS", 16)
+    NCBI_USER_KEY_WORKERS: int = _env_int("NCBI_USER_KEY_WORKERS", 8)
+    # Requests per second of the service's own key, for all its downloads together. 0 = 9 with a
+    # key, 2.5 without (NCBI's defaults, minus a margin). Raise only as far as NCBI granted.
+    NCBI_RATE_PER_S: float = _env_float("NCBI_RATE_PER_S", 0.0)
+    # Requests per second of a key a user brings (NCBI's default limit per key is 10).
+    NCBI_USER_KEY_RATE_PER_S: float = _env_float("NCBI_USER_KEY_RATE_PER_S", 9.0)
     # All API processes on a host share ONE NCBI budget through a small lock file (default: next to
     # the sequences results; set this to put it elsewhere, for example a volume shared by replicas).
     NCBI_RATE_STATE_FILE: str = os.getenv("NCBI_RATE_STATE_FILE", "")
@@ -99,10 +107,13 @@ class Settings:
     SEQUENCES_PLAN_MAX_GENES: int = _env_int("SEQUENCES_PLAN_MAX_GENES", 200)
     # Concurrent GFF-reading requests (/transcripts, the sequence count of POST /downloads) per worker.
     SEQUENCES_PLAN_MAX_INFLIGHT: int = _env_int("SEQUENCES_PLAN_MAX_INFLIGHT", 3)
-    SEQUENCES_BATCH_GENES: int = _env_int("SEQUENCES_BATCH_GENES", 25)
-    # Threads of one download: GFF resolving (one open index each, up to SEQUENCES_MAX_INDEX_MB) and
-    # gffread children (up to GFFREAD_MAX_DATA_MB each). Worst case in RAM, about
-    # RESOLVE_WORKERS * 256 MB + GFFREAD_WORKERS * 128 MB (about 1.3 GB with the defaults).
+    # A batch ends at this many genes or this many base pairs of genes, whichever comes first
+    # (a download holds two batches of fetched sequence).
+    SEQUENCES_BATCH_GENES: int = _env_int("SEQUENCES_BATCH_GENES", 100)
+    SEQUENCES_BATCH_BP: int = _env_int("SEQUENCES_BATCH_BP", 8_000_000)
+    # Shared by ALL running downloads: GFF resolving (one open index each, up to
+    # SEQUENCES_MAX_INDEX_MB) and gffread children (up to GFFREAD_MAX_DATA_MB each). Worst case in
+    # RAM, about RESOLVE_WORKERS * 256 MB + GFFREAD_WORKERS * 128 MB (about 1.3 GB with the defaults).
     SEQUENCES_RESOLVE_WORKERS: int = _env_int("SEQUENCES_RESOLVE_WORKERS", 3)
     SEQUENCES_GFFREAD_WORKERS: int = _env_int("SEQUENCES_GFFREAD_WORKERS", 4)
     # Downloads (requests, status, gzipped FASTA, quota ledger) live here, shared by all workers.
@@ -128,7 +139,16 @@ class Settings:
     # DOWNLOADS_FAIR_WINDOW_S seconds (ties: oldest first), so one client's big downloads cannot make
     # everyone else wait behind them. 0 = plain first come, first served.
     DOWNLOADS_FAIR_WINDOW_S: int = _env_int("DOWNLOADS_FAIR_WINDOW_S", 3600)
-    # One queue for the whole container: a file lock lets one runner at a time work (NCBI budget).
+    # Downloads that run at once: on the service's NCBI key, and on keys users bring (header
+    # X-NCBI-API-Key; one running per key, not counted in the daily quota, waiting or running per
+    # client up to DOWNLOADS_KEY_IP_MAX_ACTIVE, besides the SEQUENCES_IP_MAX_ACTIVE without a key).
+    DOWNLOADS_SERVER_SLOTS: int = _env_int("DOWNLOADS_SERVER_SLOTS", 3)
+    DOWNLOADS_KEY_SLOTS: int = _env_int("DOWNLOADS_KEY_SLOTS", 3)
+    DOWNLOADS_KEY_IP_MAX_ACTIVE: int = _env_int("DOWNLOADS_KEY_IP_MAX_ACTIVE", 3)
+    # Users' keys are held in RAM only, one file per download, until it ends. Default
+    # /dev/shm/annotrieve-keys: shared by the workers, gone when the container restarts.
+    DOWNLOADS_KEY_DIR: str = os.getenv("DOWNLOADS_KEY_DIR", "")
+    # One runner for the whole container: it holds this lock and works the slots above.
     DOWNLOADS_LOCK_FILE: str = os.getenv("DOWNLOADS_LOCK_FILE", "")
     DOWNLOADS_POLL_S: float = _env_float("DOWNLOADS_POLL_S", 2.0)
     # Proxies in front of the API that append to X-Forwarded-For (Traefik = 1): the client IP is the

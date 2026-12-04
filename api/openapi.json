@@ -802,7 +802,7 @@
     }
   },
   "info": {
-    "description": "From gene names to annotations, gene coordinates and sequences.\n\n- **search**: `/names` (prefix discovery), `/hits` (which annotations contain these exact gene names).\n- **loci**: `/loci` (where those genes are: one row per gene, as json, tsv or ndjson).\n- **distributions**: `POST /distributions` (gene length per clade) and `GET /distributions/{taxid}/points` (one dot per annotation).\n- **downloads**: `/downloads` (queue a CDS, transcript or protein FASTA for up to 1,000 genes, poll it, fetch the gzipped file; `?dry_run=true` estimates), `/downloads/quota`, and `/transcripts` and `/genes/{locus_ref}/transcripts` (which transcripts a request would pick).\n- **annotations**: per-annotation genes and cross-references (legacy shard-backed).",
+    "description": "From gene names to annotations, gene coordinates and sequences.\n\n- **search**: `/names` (prefix discovery), `/hits` (which annotations contain these exact gene names).\n- **loci**: `/loci` (where those genes are: one row per gene, as json, tsv or ndjson).\n- **distributions**: `POST /distributions` (gene length per clade) and `GET /distributions/{taxid}/points` (one dot per annotation).\n- **downloads**: `/downloads` (queue a CDS, transcript or protein FASTA for up to 1,000 genes, poll it, fetch the gzipped file; `?dry_run=true` estimates), `/downloads/quota`, optionally with your own NCBI API key, and `/transcripts` and `/genes/{locus_ref}/transcripts` (which transcripts a request would pick).\n- **annotations**: per-annotation genes and cross-references (legacy shard-backed).",
     "title": "Annotrieve xrefs",
     "version": "1.1.0"
   },
@@ -1559,7 +1559,7 @@
     },
     "/downloads": {
       "post": {
-        "description": "Queue a CDS, transcript, protein or genomic (whole span with introns) FASTA for the genes of a query or an explicit list.\n\nAll downloads wait in one queue (one runs at a time, because of the NCBI request budget). The\nanswer is `202` with the status; poll `GET /downloads/{id}` and fetch `/fasta` when `state`\nis `done`. An equal request returns the download that exists.",
+        "description": "Queue a CDS, transcript, protein or genomic (whole span with introns) FASTA for the genes of a query or an explicit list.\n\nA few downloads run at once and share the service's NCBI request budget; with your own key\n(header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The\nanswer is `202` with the status; poll `GET /downloads/{id}` and fetch `/fasta` when `state`\nis `done`. An equal request returns the download that exists.",
         "operationId": "create_download_downloads_post",
         "parameters": [
           {
@@ -1572,6 +1572,24 @@
               "description": "only count and estimate; nothing is queued and no quota is used",
               "title": "Dry Run",
               "type": "boolean"
+            }
+          },
+          {
+            "description": "your own NCBI API key (optional): the download waits in its own queue, uses that key's request budget and no daily quota. Held in memory until the download ends.",
+            "in": "header",
+            "name": "X-NCBI-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "your own NCBI API key (optional): the download waits in its own queue, uses that key's request budget and no daily quota. Held in memory until the download ends.",
+              "title": "X-Ncbi-Api-Key"
             }
           }
         ],
@@ -1604,7 +1622,7 @@
             "description": "`too_many_genes` or `too_many_sequences` (over the limit of one download)"
           },
           "422": {
-            "description": "Invalid request (`validation_error`, `exactly_one_source`, `unknown_rank_key`, `invalid_locus_ref`, ...)"
+            "description": "Invalid request (`validation_error`, `exactly_one_source`, `unknown_rank_key`, `invalid_locus_ref`, `invalid_ncbi_api_key`, ...)"
           },
           "429": {
             "description": "`too_many_active_downloads` or `daily_quota_exceeded` for this client IP (see `Retry-After` and GET /downloads/quota)"
@@ -1621,7 +1639,7 @@
     },
     "/downloads/quota": {
       "get": {
-        "description": "New downloads used and left in the last 24 hours (an equal request is free), and the\ndownloads of this client that are waiting or running now.",
+        "description": "New downloads used and left in the last 24 hours (an equal request is free), and the\ndownloads of this client that are waiting or running now. `active` and `max_active` are those\non the service's NCBI key; `own_key` those on a key the client brings, which have no daily\nquota.",
         "operationId": "get_download_quota_downloads_quota_get",
         "responses": {
           "200": {

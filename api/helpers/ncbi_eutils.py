@@ -1,7 +1,9 @@
 """NCBI E-utilities efetch client with process-wide rate limiting and cache."""
 from __future__ import annotations
 
+import copy
 import fcntl
+import hashlib
 import logging
 import os
 import random
@@ -23,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 EUTILS_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 
-# NCBI: 10 req/s with key, 3 without. Stay under.
+# NCBI: 10 req/s with key, 3 without (more on request: NCBI_RATE_PER_S). Stay under.
 _RATE_WITH_KEY = 9.0
 _RATE_WITHOUT_KEY = 2.5
 
@@ -178,6 +180,11 @@ class SharedRateLimiter:
             self._fd = None
 
 
+def key_id(api_key: str) -> str:
+    """Stand-in for a user's key wherever one must be told apart from another (never the key)."""
+    return hashlib.sha256(("annotrieve-xrefs|ncbi|" + api_key).encode()).hexdigest()[:16]
+
+
 def default_state_file() -> Path:
     """Where the shared budget lives: next to the results, so replicas that share that volume share
     the budget too (``NCBI_RATE_STATE_FILE`` overrides)."""
@@ -229,8 +236,11 @@ class _WindowCache:
 
 
 def _default_rate() -> float:
-    """The whole host's NCBI budget (requests per second); every process shares it through
-    :class:`SharedRateLimiter`. ``NCBI_WORKERS`` only sets thread parallelism."""
+    """The whole host's budget for the service's own key (requests per second); every process shares
+    it through :class:`SharedRateLimiter`. ``NCBI_WORKERS`` only sets thread parallelism."""
+    configured = float(settings.NCBI_RATE_PER_S)
+    if configured > 0:
+        return configured
     key = (settings.NCBI_API_KEY or "").strip()
     return _RATE_WITH_KEY if key else _RATE_WITHOUT_KEY
 
@@ -294,8 +304,11 @@ class NcbiEutilsClient:
         self._tool = (settings.NCBI_TOOL or "").strip() or "annotrieve-xrefs"
         rate = rate_per_sec if rate_per_sec is not None else _default_rate()
         # An explicit rate is a local limit (tests, scripts); the service uses the shared budget.
+        self._state_file: Path | None = None
+        self._owns_http = True
         if rate_per_sec is None or state_file is not None:
-            self._bucket = SharedRateLimiter(rate, state_file or default_state_file())
+            self._state_file = Path(state_file or default_state_file())
+            self._bucket = SharedRateLimiter(rate, self._state_file)
         else:
             self._bucket = _TokenBucket(rate)
         mb = settings.SEQUENCES_CACHE_MB if cache_mb is None else cache_mb
@@ -324,11 +337,54 @@ class NcbiEutilsClient:
     def has_api_key(self) -> bool:
         return self._api_key is not None
 
+    def with_key(self, api_key: str) -> "NcbiEutilsClient":
+        """A client that spends a user's own key: its own request budget (shared by every process,
+        one per key), the same connections and sequence cache. Close it when done."""
+        other = copy.copy(self)
+        other._api_key = api_key
+        other._owns_http, other._closed = False, False
+        if self._state_file is not None:
+            other._state_file = self._state_file.with_name(
+                f"{self._state_file.name}-{key_id(api_key)}")
+            other._bucket = SharedRateLimiter(float(settings.NCBI_USER_KEY_RATE_PER_S),
+                                              other._state_file)
+        else:                                       # a local limit (tests, scripts): the same rate
+            interval = self._bucket.interval
+            other._bucket = _TokenBucket(1.0 / interval if interval > 0 else 0.0)
+        return other
+
+    def check_key(self) -> None:
+        """One tiny request that NCBI answers only for a valid key; raises :class:`NcbiError`
+        (``ncbi_api_key_rejected`` when the key is not accepted)."""
+        self._request_with_retries(
+            self._params("NC_000017.11", 1, 1), accession="NC_000017.11", attempts=2)
+
+    def _params(self, accession: str, start: int, stop: int) -> dict[str, str | int]:
+        params: dict[str, str | int] = {
+            "db": "nuccore",
+            "id": accession,
+            "rettype": "fasta",
+            "retmode": "text",
+            "seq_start": start,
+            "seq_stop": stop,
+            "strand": 1,
+            "tool": self._tool,
+            "email": self._email,
+        }
+        if self._api_key:
+            params["api_key"] = self._api_key
+        return params
+
+    def _scrub(self, text: str) -> str:
+        """``text`` without the API key (NCBI repeats a rejected key in its answer)."""
+        return text.replace(self._api_key, "***") if self._api_key else text
+
     def close(self) -> None:
         if not self._closed:
             if isinstance(self._bucket, SharedRateLimiter):
                 self._bucket.close()
-            self._client.close()
+            if self._owns_http:
+                self._client.close()
             self._closed = True
 
     def clear_cache(self) -> None:
@@ -367,19 +423,7 @@ class NcbiEutilsClient:
                 expected_length=expected,
             )
 
-        params: dict[str, str | int] = {
-            "db": "nuccore",
-            "id": accession,
-            "rettype": "fasta",
-            "retmode": "text",
-            "seq_start": window.start,
-            "seq_stop": window.stop,
-            "strand": 1,
-            "tool": self._tool,
-            "email": self._email,
-        }
-        if self._api_key:
-            params["api_key"] = self._api_key
+        params = self._params(accession, window.start, window.stop)
 
         text = self._request_with_retries(params, accession=accession)
         sequence = _parse_fasta_body(text)
@@ -419,7 +463,8 @@ class NcbiEutilsClient:
         for attempt in range(attempts):
             self._bucket.acquire()
             try:
-                response = self._client.get(EUTILS_EFETCH, params=params)
+                # POST: the key travels in the body, never in a URL that something may log.
+                response = self._client.post(EUTILS_EFETCH, data=params)
             except httpx.TimeoutException as exc:
                 last_exc = exc
                 if attempt + 1 >= attempts:
@@ -436,7 +481,7 @@ class NcbiEutilsClient:
                 if attempt + 1 >= attempts:
                     raise NcbiError(
                         "ncbi_error",
-                        f"NCBI efetch failed for {accession}: {exc}",
+                        self._scrub(f"NCBI efetch failed for {accession}: {exc}"),
                         status=502,
                         accession=accession,
                     ) from exc
@@ -482,9 +527,16 @@ class NcbiEutilsClient:
                     accession=accession,
                 )
 
+            if response.status_code in (400, 401, 403) and "api key" in (response.text or "").lower():
+                raise NcbiError(
+                    "ncbi_api_key_rejected",
+                    "NCBI did not accept the API key",
+                    status=422,
+                )
+
             if response.status_code != 200:
                 # 4xx other than 429: do not retry.
-                body_preview = (response.text or "")[:200]
+                body_preview = self._scrub(response.text or "")[:200]
                 raise NcbiError(
                     "ncbi_error",
                     (
@@ -499,7 +551,7 @@ class NcbiEutilsClient:
             text = response.text or ""
             # Some NCBI errors arrive as HTTP 200 with an explanatory body.
             if not text.lstrip().startswith(">"):
-                preview = text.strip()[:200]
+                preview = self._scrub(text).strip()[:200]
                 # NCBI sometimes spaces its letters out ("F a i l e d ..."): compare without blanks.
                 compact = re.sub(r"[\s\x00]+", "", preview).lower()
                 if "notfound" in compact or "failed" in compact:

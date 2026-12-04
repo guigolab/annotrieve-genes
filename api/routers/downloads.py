@@ -1,7 +1,9 @@
 """FASTA downloads (``/downloads``) and transcript choice (``/transcripts``, ``/genes/{ref}/transcripts``).
 
-``POST /downloads`` puts a request in the one queue and answers 202 with a link; a runner (one at a
-time for the whole container, see ``seq_runner``) produces a gzipped FASTA and a report. The id of
+``POST /downloads`` puts a request in the queue and answers 202 with a link; a runner (one for the
+whole container, several downloads at once, see ``seq_runner``) produces a gzipped FASTA and a
+report. A caller may bring an NCBI API key (header ``X-NCBI-API-Key``): the download then waits in
+the queue of users' keys, spends that key's request budget and does not use the daily quota. The id of
 a download is a hash of the normalised request and the data version: an equal request finds the
 download that exists instead of making a second one.
 """
@@ -12,7 +14,7 @@ import os
 from collections.abc import Iterator
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -20,14 +22,23 @@ from helpers.client_ip import client_ip, owner_key
 from helpers.concurrency import plan_slot
 from helpers.cursor import QueryError
 from helpers.errors import error_detail, http_for_query_error
+from helpers.ncbi_eutils import NcbiError, get_ncbi_client, key_id
+from services import seq_keys
 from services.seq_export import PlanCount, count_plan, count_sequences, run_export
 from services.seq_request import SeqRequest, parse_request
 from services.seq_resolve import GeneResolver, SeqError
 from services.seq_results import (
-    entries,
+    SERVER,
+    USER_KEY,
     Refused,
+    active_downloads,
     admission_lock,
     admit,
+    check_active,
+    entries,
+    lane_of,
+    max_active,
+    move_to_own_key,
     enqueue,
     fasta_path,
     mark_downloaded,
@@ -60,7 +71,8 @@ POST_RESPONSES = {
     404: {**_ERR, "description": "`no_genes_matched`, or a pinned/unknown locus (loci mode, on_error=fail)"},
     413: {**_ERR, "description": "`too_many_genes` or `too_many_sequences` (over the limit of one download)"},
     422: {**_ERR, "description": "Invalid request (`validation_error`, `exactly_one_source`, "
-                                 "`unknown_rank_key`, `invalid_locus_ref`, ...)"},
+                                 "`unknown_rank_key`, `invalid_locus_ref`, `invalid_ncbi_api_key`, "
+                                 "...)"},
     429: {**_ERR, "description": "`too_many_active_downloads` or `daily_quota_exceeded` for this "
                                  "client IP (see `Retry-After` and GET /downloads/quota)"},
     503: {**_ERR, "description": "`downloads_queue_full`, `downloads_capacity`, "
@@ -199,6 +211,7 @@ def _payload(request: Request, rid: str, st: dict) -> dict:
     out: dict[str, Any] = {
         "id": rid, "output": "fasta", "state": state,
         "created_at": st.get("created"),
+        "own_ncbi_key": lane_of(st) == USER_KEY,
         "queue_position": queue_position(rid) if state == "queued" else None,
         "progress": {"genes_done": st.get("done", 0), "genes_total": st.get("total")},
         "n_sequences": st.get("n_sequences"), "n_genes": st.get("n_genes"),
@@ -228,27 +241,106 @@ def _stored_file(rid: str) -> bool:
             responses={200: {"description": "Rolling 24-hour quota of the calling IP."}})
 def get_download_quota(request: Request):
     """New downloads used and left in the last 24 hours (an equal request is free), and the
-    downloads of this client that are waiting or running now."""
+    downloads of this client that are waiting or running now. `active` and `max_active` are those
+    on the service's NCBI key; `own_key` those on a key the client brings, which have no daily
+    quota."""
     owner = owner_key(client_ip(request))
     q = quota_status(owner)
-    active = sum(1 for _d, st in entries() if st and st.get("owner") == owner
-                 and st.get("state") in ("queued", "running"))
-    return {**q, "active": active, "max_active": int(settings.SEQUENCES_IP_MAX_ACTIVE),
-            "free_max_genes": int(settings.DOWNLOADS_FREE_MAX_GENES)}
+    ents = entries()
+    return {**q, "active": active_downloads(owner, SERVER, ents), "max_active": max_active(SERVER),
+            "free_max_genes": int(settings.DOWNLOADS_FREE_MAX_GENES),
+            "requests_per_s": _rate(get_ncbi_client()), "slots": int(settings.DOWNLOADS_SERVER_SLOTS),
+            "own_key": {"active": active_downloads(owner, USER_KEY, ents),
+                        "max_active": max_active(USER_KEY),
+                        "slots": int(settings.DOWNLOADS_KEY_SLOTS),
+                        "requests_per_s": float(settings.NCBI_USER_KEY_RATE_PER_S)}}
+
+
+def _rate(client) -> float | None:
+    interval = client.rate_interval
+    return round(1.0 / interval, 1) if interval > 0 else None
+
+
+def _refused(exc: Refused) -> HTTPException:
+    return HTTPException(status_code=exc.status,
+                         detail=error_detail(exc.code, str(exc), **exc.extra),
+                         headers={"Retry-After": str(exc.retry_after)})
+
+
+def _own_key(raw: str | None) -> str | None:
+    """The caller's NCBI key from the header, or None; its shape is checked before anything else."""
+    key = (raw or "").strip()
+    if not key:
+        return None
+    if int(settings.DOWNLOADS_KEY_SLOTS) <= 0:
+        raise HTTPException(status_code=503, detail=error_detail(
+            "own_keys_disabled", "downloads with your own NCBI API key are switched off"))
+    if not seq_keys.well_formed(key):
+        raise HTTPException(status_code=422, detail=error_detail(
+            "invalid_ncbi_api_key", "this does not look like an NCBI API key"))
+    return key
+
+
+def _check_with_ncbi(key: str) -> None:
+    """Ask NCBI whether the key works, so that a made-up key cannot skip the daily quota."""
+    client = get_ncbi_client().with_key(key)
+    try:
+        client.check_key()
+    except NcbiError as exc:
+        if exc.code == "ncbi_api_key_rejected":
+            raise HTTPException(status_code=422, detail=error_detail(
+                "invalid_ncbi_api_key", "NCBI did not accept this API key")) from None
+        if exc.code == "ncbi_rate_limited":
+            raise HTTPException(status_code=429, detail=error_detail(
+                "ncbi_key_rate_limited", "this NCBI API key is over its request limit; retry shortly"),
+                headers={"Retry-After": "30"}) from None
+        raise HTTPException(status_code=503, detail=error_detail(
+            "ncbi_unreachable", "the NCBI API key could not be checked; retry shortly"),
+            headers={"Retry-After": "30"}) from None
+    finally:
+        client.close()
+
+
+def _use_own_key(request: Request, rid: str, key: str) -> JSONResponse | None:
+    """An equal download is waiting without a key and its owner now brings one: move it to the
+    queue of users' keys. Anyone else just gets the download as it is."""
+    st = read_status(rid)
+    owner = owner_key(client_ip(request))
+    if not (st and st.get("state") == "queued" and lane_of(st) == SERVER
+            and st.get("owner") == owner):
+        return None
+    _check_with_ncbi(key)
+    with admission_lock():
+        st = read_status(rid)
+        if not (st and st.get("state") == "queued" and lane_of(st) == SERVER):
+            return None
+        try:
+            check_active(owner, USER_KEY)
+        except Refused as exc:
+            raise _refused(exc) from exc
+        st = move_to_own_key(rid, key, key_id(key))
+    return _reply(request, rid, st, 202)
 
 
 @router.post("/downloads", responses=POST_RESPONSES, summary="Ask for a FASTA download",
              response_model=None)
 def create_download(body: DownloadBody, request: Request,
                     dry_run: bool = Query(False, description="only count and estimate; nothing is "
-                                                             "queued and no quota is used")):
+                                                             "queued and no quota is used"),
+                    ncbi_api_key: str | None = Header(
+                        None, alias=seq_keys.HEADER,
+                        description="your own NCBI API key (optional): the download waits in its "
+                                    "own queue, uses that key's request budget and no daily quota. "
+                                    "Held in memory until the download ends.")):
     """Queue a CDS, transcript, protein or genomic (whole span with introns) FASTA for the genes of a query or an explicit list.
 
-    All downloads wait in one queue (one runs at a time, because of the NCBI request budget). The
+    A few downloads run at once and share the service's NCBI request budget; with your own key
+    (header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The
     answer is `202` with the status; poll `GET /downloads/{id}` and fetch `/fasta` when `state`
     is `done`. An equal request returns the download that exists.
     """
     req = _parse(body, default_action="cds" if dry_run else None)
+    key = None if dry_run else _own_key(ncbi_api_key)
     src = _open_source(req)
     try:
         rid = req.result_id(src.data_version)
@@ -277,7 +369,8 @@ def create_download(body: DownloadBody, request: Request,
         if status and status["state"] == "done" and _stored_file(rid):
             return _reply(request, rid, status, 200)
         if status and status["state"] in ("queued", "running"):
-            return _reply(request, rid, status, 202)
+            moved = _use_own_key(request, rid, key) if key else None
+            return moved or _reply(request, rid, status, 202)
 
         counted = _count(src, req)
         if not counted.complete:
@@ -303,6 +396,13 @@ def create_download(body: DownloadBody, request: Request,
             size = max(size, n_seq)
 
         owner = owner_key(client_ip(request))
+        lane = USER_KEY if key else SERVER
+        if key:
+            try:
+                check_active(owner, lane)              # before asking NCBI about the key
+            except Refused as exc:
+                raise _refused(exc) from exc
+            _check_with_ncbi(key)
         with admission_lock():
             # Look again now that no other request can change the state: an equal request that
             # arrived while this one was counting must not be queued twice or charged twice.
@@ -312,13 +412,12 @@ def create_download(body: DownloadBody, request: Request,
             if status and status["state"] in ("queued", "running"):
                 return _reply(request, rid, status, 202)
             try:
-                admit(owner, size)
+                admit(owner, size, lane)
             except Refused as exc:
-                raise HTTPException(
-                    status_code=exc.status, detail=error_detail(exc.code, str(exc), **exc.extra),
-                    headers={"Retry-After": str(exc.retry_after)}) from exc
+                raise _refused(exc) from exc
             stored = enqueue(rid, body.model_dump(exclude_none=True) | {"action": req.action.value},
-                             owner=owner, total=counted.n_genes, data_version=src.data_version)
+                             owner=owner, total=counted.n_genes, data_version=src.data_version,
+                             api_key=key, api_key_id=key_id(key) if key else None)
         return _reply(request, rid, stored, 202)
     finally:
         src.close()

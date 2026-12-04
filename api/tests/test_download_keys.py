@@ -1,0 +1,267 @@
+"""Parallel runner slots and downloads on a user's own NCBI key."""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from pathlib import Path
+from urllib.parse import parse_qsl
+
+import httpx
+import pytest
+
+import settings as settings_mod
+from helpers.ncbi_eutils import NcbiError, NcbiEutilsClient, key_id, reset_ncbi_client
+from helpers.windows import GenomicWindow
+from services import seq_keys
+from services.seq_results import USER_KEY, admission_lock, read_status, results_root
+from services.seq_runner import run_pending_once, stop_runner
+from services.seq_slots import pool
+from tests.test_sequences_api import TP53, _variant, dl, limits, seq_client  # noqa: F401
+
+KEY_A, KEY_B, BAD = "a" * 36, "b" * 36, "0" * 36
+HEADER = seq_keys.HEADER
+
+
+class Ncbi:
+    """A stand-in for NCBI that remembers which key and method each request used."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[str, str, str]] = []       # (method, key, url)
+        self.refuse: set[str] = {BAD}
+        self.hold = threading.Event()
+        self.hold.set()
+        self.active, self.peak = 0, 0
+        self._lock = threading.Lock()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        p = dict(parse_qsl(request.content.decode()))
+        key = p.get("api_key", "")
+        self.seen.append((request.method, key, str(request.url)))
+        if key in self.refuse:
+            return httpx.Response(400, text=f'{{"error":"API key invalid","api-key":"{key}"}}')
+        n = int(p["seq_stop"]) - int(p["seq_start"]) + 1
+        if n > 1:                                       # a real fetch, not the key check
+            with self._lock:
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+            self.hold.wait(10)
+            with self._lock:
+                self.active -= 1
+        return httpx.Response(200, text=">chr1\n" + ("ACGT" * (n // 4 + 1))[:n] + "\n")
+
+
+@pytest.fixture()
+def keyed(seq_client, limits, monkeypatch):
+    client, work = seq_client
+    ncbi = Ncbi()
+    monkeypatch.setattr(settings_mod.settings, "NCBI_API_KEY", "")
+    reset_ncbi_client(NcbiEutilsClient(rate_per_sec=1000, cache_mb=0,
+                                       transport=httpx.MockTransport(ncbi)))
+    yield client, ncbi, limits
+    ncbi.hold.set()
+
+
+def post(client, body, key=None, **headers):
+    if key:
+        headers[HEADER] = key
+    return client.post("/downloads", json=body, headers=headers)
+
+
+def files_containing(text: str) -> list[Path]:
+    return [p for p in results_root().rglob("*") if p.is_file() and text.encode() in p.read_bytes()]
+
+
+def test_a_download_on_the_users_key_spends_that_key_and_forgets_it(keyed, caplog):
+    client, ncbi, _ = keyed
+    caplog.set_level(logging.DEBUG)
+    r = dl(client, TP53, headers={HEADER: KEY_A})
+    assert r.status_code == 200, r.text
+    assert {key for _m, key, _u in ncbi.seen} == {KEY_A}
+    assert all(method == "POST" and KEY_A not in url for method, _k, url in ncbi.seen)
+    assert client.get(f"/downloads/{r.id}").json()["own_ncbi_key"] is True
+    assert seq_keys.stored_ids() == [] and files_containing(KEY_A) == []
+    assert KEY_A not in caplog.text
+
+
+def test_while_waiting_the_key_is_only_in_the_key_folder(keyed):
+    client, _ncbi, _ = keyed
+    stop_runner()
+    rid = post(client, TP53, KEY_A).json()["id"]
+    assert seq_keys.load(rid) == KEY_A and files_containing(KEY_A) == []
+    assert oct((seq_keys.key_dir() / rid).stat().st_mode & 0o777) == "0o600"
+    assert client.delete(f"/downloads/{rid}").status_code == 204
+    assert seq_keys.stored_ids() == []
+
+
+@pytest.mark.parametrize("key", ["short", "x y" * 12, BAD])
+def test_a_key_that_ncbi_would_not_take_is_refused_without_being_repeated(keyed, key):
+    client, _ncbi, _ = keyed
+    r = post(client, TP53, key)
+    assert r.status_code == 422 and r.json()["detail"]["code"] == "invalid_ncbi_api_key"
+    assert key not in r.text and seq_keys.stored_ids() == []
+
+
+def test_a_rejected_key_never_appears_in_an_error(keyed):
+    client, ncbi, _ = keyed
+    stop_runner()
+    rid = post(client, TP53, KEY_A).json()["id"]
+    ncbi.refuse.add(KEY_A)                                  # revoked while waiting
+    assert run_pending_once() == 1
+    st = client.get(f"/downloads/{rid}").json()
+    assert st["state"] == "failed" and st["error"]["code"] == "ncbi_api_key_rejected"
+    assert KEY_A not in str(st) and files_containing(KEY_A) == [] and seq_keys.stored_ids() == []
+    client_a = NcbiEutilsClient(rate_per_sec=1000, transport=httpx.MockTransport(
+        lambda r: httpx.Response(418, text=f"teapot {KEY_A}"))).with_key(KEY_A)
+    with pytest.raises(NcbiError) as info:
+        client_a.fetch_window(GenomicWindow("NC_1.1", 1, 4))
+    assert KEY_A not in str(info.value) and "***" in str(info.value)
+
+
+def test_a_key_lost_in_a_restart_fails_the_download_with_its_own_code(keyed):
+    client, _ncbi, _ = keyed
+    stop_runner()
+    rid = post(client, TP53, KEY_A).json()["id"]
+    seq_keys.drop(rid)
+    run_pending_once()
+    assert client.get(f"/downloads/{rid}").json()["error"]["code"] == "ncbi_key_lost"
+    again = post(client, TP53, KEY_A)                       # asked again, it runs
+    assert again.status_code == 202
+    run_pending_once()
+    assert client.get(f"/downloads/{rid}").json()["state"] == "done"
+
+
+def test_own_key_downloads_have_no_daily_quota_but_their_own_active_limit(keyed):
+    client, _ncbi, limits = keyed
+    stop_runner()
+    limits.DOWNLOADS_PER_DAY, limits.SEQUENCES_IP_MAX_ACTIVE = 1, 2
+    assert post(client, _variant(0)).status_code == 202
+    assert post(client, _variant(1)).json()["detail"]["code"] == "daily_quota_exceeded"
+    for i in (1, 2, 3):
+        assert post(client, _variant(i), KEY_A).status_code == 202
+    r = post(client, _variant(4), KEY_A)
+    assert r.status_code == 429 and r.json()["detail"]["code"] == "too_many_active_downloads"
+    assert r.json()["detail"]["lane"] == USER_KEY
+    q = client.get("/downloads/quota").json()
+    assert (q["used"], q["active"], q["own_key"]["active"], q["own_key"]["max_active"]) == (1, 1, 3, 3)
+
+
+def test_queue_positions_are_per_group(keyed):
+    client, _ncbi, limits = keyed
+    stop_runner()
+    limits.SEQUENCES_IP_MAX_ACTIVE = 0
+    a = post(client, _variant(0)).json()
+    b = post(client, _variant(1), KEY_A).json()
+    c = post(client, _variant(2)).json()
+    assert [a["queue_position"], b["queue_position"], c["queue_position"]] == [1, 1, 2]
+
+
+def test_the_owner_can_move_a_waiting_download_to_their_key(keyed):
+    client, ncbi, limits = keyed
+    stop_runner()
+    rid = post(client, TP53).json()["id"]
+    other = post(client, TP53, KEY_B, **{"x-forwarded-for": "203.0.113.9"}).json()
+    assert other["id"] == rid and other["own_ncbi_key"] is False and seq_keys.stored_ids() == []
+    mine = post(client, TP53, KEY_A).json()
+    assert mine["id"] == rid and mine["own_ncbi_key"] is True
+    run_pending_once()
+    assert {key for _m, key, _u in ncbi.seen} == {KEY_A}
+
+
+def wait_for(condition, seconds: float = 10.0) -> None:
+    end = time.time() + seconds
+    while not condition():
+        assert time.time() < end, "timed out"
+        time.sleep(0.01)
+
+
+def test_each_group_runs_side_by_side_and_one_download_per_key(keyed, monkeypatch):
+    client, ncbi, limits = keyed
+    stop_runner()
+    limits.SEQUENCES_IP_MAX_ACTIVE = 0
+    monkeypatch.setattr(settings_mod.settings, "DOWNLOADS_KEY_IP_MAX_ACTIVE", 0)
+    monkeypatch.setattr(settings_mod.settings, "DOWNLOADS_SERVER_SLOTS", 2)
+    monkeypatch.setattr(settings_mod.settings, "DOWNLOADS_KEY_SLOTS", 2)
+    server = [post(client, _variant(i)).json()["id"] for i in range(3)]
+    mine = [post(client, {**_variant(i), "action": "transcript"}, KEY_A).json()["id"]
+            for i in range(2)]
+    theirs = post(client, {**TP53, "action": "protein"}, KEY_B).json()["id"]
+    ncbi.hold.clear()
+    ran: list[int] = []
+    runner = threading.Thread(target=lambda: ran.append(run_pending_once()))
+    runner.start()
+
+    def running():
+        return {i for i in server + mine + [theirs] if read_status(i)["state"] == "running"}
+
+    wait_for(lambda: len(running()) == 4)
+    time.sleep(0.2)
+    assert running() == {server[0], server[1], mine[0], theirs}    # mine[1] waits for its key
+    ncbi.hold.set()
+    runner.join(20)
+    assert ran == [6]
+    assert all(read_status(i)["state"] == "done" for i in server + mine + [theirs])
+    assert ncbi.peak >= 2 and seq_keys.stored_ids() == []
+    assert read_status(mine[1])["started"] >= read_status(mine[0])["started"]
+
+
+def test_a_stopping_worker_keeps_the_key_with_the_requeued_download(keyed):
+    from services import seq_runner
+    client, ncbi, _ = keyed
+    stop_runner()
+    rid = post(client, TP53, KEY_A).json()["id"]
+    ncbi.hold.clear()
+    runner = threading.Thread(target=lambda: seq_runner.run_pending_once(stoppable=True))
+    seq_runner._stop.clear()
+    runner.start()
+    wait_for(lambda: ncbi.active > 0)
+    seq_runner._stop.set()
+    ncbi.hold.set()
+    runner.join(20)
+    seq_runner._stop.clear()
+    assert read_status(rid)["state"] == "queued" and seq_keys.load(rid) == KEY_A
+    assert run_pending_once() == 1 and read_status(rid)["state"] == "done"
+
+
+def test_users_keys_get_a_budget_each(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings_mod.settings, "NCBI_RATE_PER_S", 27.0)
+    monkeypatch.setattr(settings_mod.settings, "NCBI_USER_KEY_RATE_PER_S", 9.0)
+    base = NcbiEutilsClient(state_file=tmp_path / "rate", rate_per_sec=27.0)
+    a, b = base.with_key(KEY_A), base.with_key(KEY_B)
+    assert abs(a.rate_interval - 1 / 9) < 1e-9 and abs(base.rate_interval - 1 / 27) < 1e-9
+    assert a._bucket._path != b._bucket._path != base._bucket._path
+    assert a._bucket._path.name.endswith(key_id(KEY_A)) and KEY_A not in str(a._bucket._path)
+    a.close()
+    base._bucket.acquire()                                  # still usable after a key client closed
+    base.close()
+
+
+def test_open_indexes_are_shared_by_all_downloads(monkeypatch):
+    monkeypatch.setattr(settings_mod.settings, "SEQUENCES_RESOLVE_WORKERS", 2)
+    inside, peak, lock = [0], [0], threading.Lock()
+
+    def work(who):
+        with pool.running():
+            for _ in range(20):
+                with pool.index(who):
+                    with lock:
+                        inside[0] += 1
+                        peak[0] = max(peak[0], inside[0])
+                    time.sleep(0.001)
+                    with lock:
+                        inside[0] -= 1
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert peak[0] == 2
+
+
+def test_the_browser_may_send_the_key_header(keyed):
+    client, _ncbi, _ = keyed
+    r = client.options("/downloads", headers={
+        "Origin": "https://example.org", "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": HEADER})
+    assert r.status_code == 200 and HEADER.lower() in r.headers["access-control-allow-headers"].lower()

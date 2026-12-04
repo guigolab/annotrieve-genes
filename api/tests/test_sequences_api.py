@@ -6,6 +6,7 @@ import sqlite3
 import time
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qsl
 
 import httpx
 import pysam
@@ -75,7 +76,7 @@ fake_gffread.calls = 0
 
 def mock_ncbi() -> NcbiEutilsClient:
     def handler(request: httpx.Request) -> httpx.Response:
-        p = dict(request.url.params)
+        p = dict(parse_qsl(request.content.decode()))
         n = int(p["seq_stop"]) - int(p["seq_start"]) + 1
         return httpx.Response(200, text=">chr1\n" + ("ACGT" * (n // 4 + 1))[:n] + "\n")
     return NcbiEutilsClient(rate_per_sec=1000, cache_mb=0, transport=httpx.MockTransport(handler))
@@ -106,6 +107,7 @@ def seq_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                                         "SEQUENCES_MAX_SEQUENCES", "SEQUENCES_BATCH_GENES",
                                         "NCBI_WORKERS", "SEQUENCES_DEADLINE_S", "DOWNLOADS_PER_DAY",
                                         "DOWNLOADS_POLL_S", "DOWNLOADS_LOCK_FILE",
+                                        "DOWNLOADS_KEY_DIR",
                                         "SEQUENCES_MAX_GENES")}
     s.PRESENCE_DIR = str(work / "serve")
     s.ANNOTATIONS_DIR = str(ann_root)
@@ -118,6 +120,7 @@ def seq_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     s.DOWNLOADS_PER_DAY = 0                      # the quota has its own tests
     s.DOWNLOADS_POLL_S = 0.02
     s.DOWNLOADS_LOCK_FILE = str(tmp_path / "downloads.lock")
+    s.DOWNLOADS_KEY_DIR = str(tmp_path / "keys")
     presence_mod.close_presence()
     close_ncbi_client()
     reset_ncbi_client(mock_ncbi())
@@ -652,7 +655,11 @@ def test_downloads_per_day_are_capped_per_ip_but_equal_requests_are_free(seq_cli
     client, _ = seq_client
     limits.DOWNLOADS_PER_DAY = 2
     assert dl(client, _variant(0)).status_code == 200
-    assert client.get("/downloads/quota").json() | {"resets_at": None} == {
+    q = client.get("/downloads/quota").json()
+    own = q.pop("own_key")
+    assert (own["active"], own["max_active"], own["slots"], q.pop("slots")) == (0, 3, 3, 3)
+    assert q.pop("requests_per_s") > 0
+    assert q | {"resets_at": None} == {
         "limit": 2, "used": 1, "remaining": 1, "window_hours": 24, "resets_at": None,
         "active": 0, "max_active": 2, "free_max_genes": 0}
     assert dl(client, _variant(1)).status_code == 200

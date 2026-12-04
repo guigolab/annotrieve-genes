@@ -29,12 +29,13 @@ from helpers.gffread_runner import (
     parse_fasta_records,
     run_gffread,
 )
-from helpers.ncbi_eutils import NcbiError, get_ncbi_client
+from helpers.ncbi_eutils import NcbiError, NcbiEutilsClient, get_ncbi_client
 from helpers.tabix_fetch import release_memory
 from helpers.windows import CoalescedWindow, GenomicWindow, coalesce_windows, slice_sequence
 from services.seq_genes import Gene
 from services.seq_request import SeqRequest
 from services.seq_resolve import GeneResolver, Resolved, SeqError
+from services.seq_slots import pool as shared
 from settings import settings
 
 logger = logging.getLogger(__name__)
@@ -80,14 +81,13 @@ def _fatal(reason: str, message: str, locus_ref: str, **extra) -> SeqError:
                     locus_ref=locus_ref, **extra)
 
 
-def _fetch_windows(windows: list[GenomicWindow], deadline: float
-                   ) -> tuple[dict[GenomicWindow, CoalescedWindow],
+def _fetch_windows(windows: list[GenomicWindow], deadline: float, client: NcbiEutilsClient,
+                   threads: int) -> tuple[dict[GenomicWindow, CoalescedWindow],
                               dict[tuple[str, int, int], "str | NcbiError"]]:
     coalesced = coalesce_windows(
         windows, gap_bp=int(settings.SEQUENCES_COALESCE_GAP_BP),
         max_merged_bp=min(1_000_000, int(settings.SEQUENCES_MAX_WINDOW_BP)))
     parent = {m: cw for cw in coalesced for m in cw.members}
-    client = get_ncbi_client()
 
     def one(cw: CoalescedWindow):
         key = (cw.accession, cw.start, cw.stop)
@@ -98,12 +98,15 @@ def _fetch_windows(windows: list[GenomicWindow], deadline: float
             return key, exc
 
     fetched: dict[tuple[str, int, int], str | NcbiError] = {}
-    workers = min(4, max(1, len(coalesced)), max(1, int(settings.NCBI_WORKERS)))
+    workers = min(max(1, len(coalesced)), max(1, threads))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for key, value in pool.map(one, coalesced):
             if time.monotonic() > deadline:
                 raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
                                status=504)
+            if isinstance(value, NcbiError) and value.code == "ncbi_api_key_rejected":
+                # Every other request would be refused too: the download stops here.
+                raise SeqError(value.code, str(value), status=value.status)
             fetched[key] = value
     return parent, fetched
 
@@ -202,13 +205,14 @@ def _gffread_jobs(jobs: list[_Job], req: SeqRequest, work: Path, deadline: float
     try:
         write_gff(gff, lines)
         write_multi_fasta(fa, seqs)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
-                           status=504)
-        run_gffread(gff_path=gff, fasta_path=fa, out_path=raw, action=req.action,
-                    buffer_bp=jobs[0].buffer_bp, include_exon_coords=req.include_exon_coords,
-                    timeout_s=min(float(settings.GFFREAD_TIMEOUT_S), max(1.0, remaining)))
+        with shared.gffread(deadline - time.monotonic()) as free:
+            remaining = deadline - time.monotonic()
+            if not free or remaining <= 0:
+                raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
+                               status=504)
+            run_gffread(gff_path=gff, fasta_path=fa, out_path=raw, action=req.action,
+                        buffer_bp=jobs[0].buffer_bp, include_exon_coords=req.include_exon_coords,
+                        timeout_s=min(float(settings.GFFREAD_TIMEOUT_S), max(1.0, remaining)))
         got = parse_fasta_records(raw, header_for_id=headers)
         if len(got) != expected:
             raise GffreadError("gffread_failed",
@@ -289,15 +293,28 @@ def _row(*cols) -> str:
 
 def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                total: int | None = None, progress: Progress | None = None,
-               deadline: float | None = None) -> ExportResult:
+               deadline: float | None = None, client: NcbiEutilsClient | None = None,
+               fetch_threads: int | None = None) -> ExportResult:
     """
     Three stages per batch of genes: *prepare* (resolve in the GFFs, fetch NCBI windows), *process*
     (gffread, a few groups at a time) and *write* (in request order). Prepare of batch k+1 runs in a
     thread while batch k is processed, so the NCBI wait is hidden behind gffread.
 
-    Memory: two batches of NCBI windows, up to ``SEQUENCES_RESOLVE_WORKERS`` open GFF indexes, and
-    up to ``SEQUENCES_GFFREAD_WORKERS`` gffread children (each capped by ``GFFREAD_MAX_DATA_MB``).
+    Memory: two batches of NCBI windows per download (a batch ends at ``SEQUENCES_BATCH_GENES``
+    genes or ``SEQUENCES_BATCH_BP``); open GFF indexes and gffread children are shared by all running
+    downloads (see ``seq_slots``).
+
+    ``client`` is the NCBI client to spend (default: the service's own key).
     """
+    with shared.running():
+        return _run_export(req, items, out_dir=out_dir, total=total, progress=progress,
+                           deadline=deadline, client=client or get_ncbi_client(),
+                           fetch_threads=fetch_threads or int(settings.NCBI_WORKERS))
+
+
+def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total: int | None,
+                progress: Progress | None, deadline: float | None, client: NcbiEutilsClient,
+                fetch_threads: int) -> ExportResult:
     deadline = deadline if deadline is not None else (time.monotonic() + float(settings.SEQUENCES_DEADLINE_S))
     out_dir.mkdir(parents=True, exist_ok=True)
     n_resolvers = max(1, int(settings.SEQUENCES_RESOLVE_WORKERS))
@@ -336,10 +353,16 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                 buckets[gene.ord % len(resolvers)].append(i)
 
         def work(k: int) -> None:
-            for i in sorted(buckets[k], key=lambda i: (batch[i][1].ord, i)):
-                ref, gene, _reason = batch[i]
-                res = resolvers[k].resolve(gene)
-                slots[i] = (ref, gene, res, res.reason, res.message)
+            own = resolvers[k].tabix
+            with shared.index((id(resolvers), k)) as tabix:
+                resolvers[k].tabix = tabix
+                try:
+                    for i in sorted(buckets[k], key=lambda i: (batch[i][1].ord, i)):
+                        ref, gene, _reason = batch[i]
+                        res = resolvers[k].resolve(gene)
+                        slots[i] = (ref, gene, res, res.reason, res.message)
+                finally:
+                    resolvers[k].tabix = own
 
         active = [k for k in range(len(resolvers)) if buckets[k]]
         if len(active) <= 1:
@@ -352,7 +375,8 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
         ok = [r for _, _, r, reason, _ in slots if r is not None and not reason]
         parent, fetched = ({}, {})
         if ok:
-            parent, fetched = _fetch_windows([r.window for r in ok], deadline)
+            parent, fetched = _fetch_windows([r.window for r in ok], deadline, client,
+                                             fetch_threads)
         return _Prepared(slots, parent, fetched)
 
     try:
@@ -440,11 +464,15 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                 pending = (fut, len(batch))
 
             batch: list[Item] = []
+            batch_bp = 0
             for item in items:
                 batch.append(item)
-                if len(batch) >= int(settings.SEQUENCES_BATCH_GENES):
+                if item[1] is not None:
+                    batch_bp += item[1].end - item[1].start + 1 + 2 * req.buffer_bp
+                if (len(batch) >= int(settings.SEQUENCES_BATCH_GENES)
+                        or batch_bp >= int(settings.SEQUENCES_BATCH_BP)):
                     submit(batch)
-                    batch = []
+                    batch, batch_bp = [], 0
             if batch:
                 submit(batch)
             if pending is not None:

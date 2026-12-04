@@ -1,9 +1,11 @@
-"""The single queue runner of ``/downloads``.
+"""The queue runner of ``/downloads``.
 
 Every gunicorn worker starts one runner thread. A file lock (``DOWNLOADS_LOCK_FILE``, on the
-container's own disk: all workers share the container) lets only one of them run a download at a
-time, so one download at a time uses the NCBI budget and the memory of the extraction. The runner
-that holds the lock takes the oldest queued download, runs it, and goes on until none is left.
+container's own disk: all workers share the container) lets only one of them be the runner. It runs
+several downloads at once, each in a thread, in two groups of slots: ``DOWNLOADS_SERVER_SLOTS`` on
+the service's NCBI key (they share its request budget) and ``DOWNLOADS_KEY_SLOTS`` on keys users
+brought (each key has its own budget and runs one download at a time). What costs memory is shared
+between the running downloads (see ``seq_slots``). The lock is held while anything runs.
 
 Stopping and crashing. A runner that is asked to stop (worker shutdown) puts the running download
 back in the queue at its old place. A worker that dies without that chance (kill, out of memory)
@@ -28,14 +30,21 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 from helpers.cursor import QueryError
+from helpers.ncbi_eutils import get_ncbi_client
+from services import seq_keys
 from services.seq_export import run_export
 from services.seq_request import parse_request
 from services.seq_resolve import SeqError
 from services.seq_results import (
+    SERVER,
+    USER_KEY,
+    admission_lock,
     fasta_path,
+    lane_of,
     next_queued,
     record_usage,
     purge_expired,
@@ -54,6 +63,7 @@ _thread: threading.Thread | None = None
 _stop = threading.Event()
 
 
+PURGE_EVERY_S = 60.0
 MAX_ATTEMPTS = 3            # runs that ended with the worker dying before a download is given up
 MAX_STRIKES = 5             # times recording the outcome of a download failed before it is removed
 HOLD_MAX_S = 300.0          # longest wait before a download with a strike is tried again
@@ -102,25 +112,46 @@ def _record_failure(rid: str, error: dict) -> None:
     _drop_files(d)
 
 
-def run_download(rid: str, *, interruptible: bool = False) -> None:
+def claim(rid: str) -> dict | None:
+    """Mark a queued download as running and return the status it had; None if it is not queued
+    any more. Under the admission lock, so no request changes the download half-way."""
+    with admission_lock():
+        st = read_status(rid, _raw=True)
+        if not st or st.get("state") != "queued":
+            return None
+        write_status(rid, state="running", started=time.time(),
+                     attempts=int(st.get("attempts") or 0) + 1)
+        return st
+
+
+def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None = None) -> None:
     """Run one queued download to the end; its status tells how it went.
 
     With ``interruptible`` a stop request (:func:`stop_runner`) ends the run at the next progress
-    report and puts the download back in the queue.
+    report and puts the download back in the queue. ``claimed`` is what :func:`claim` returned.
     """
+    first = claimed if claimed is not None else claim(rid)
+    if first is None:
+        return
     d = result_dir(rid)
     t0 = time.monotonic()
-    owner, charge = None, True            # runner time is charged to the client, unless cancelled
+    owner, charge = first.get("owner"), True  # runner time is charged to the client, unless cancelled
+    keep_key = False
     try:
-        first = read_status(rid, _raw=True) or {}
-        owner = first.get("owner")
         waited = max(0.0, time.time() - float(first.get("created") or time.time()))
         attempts = int(first.get("attempts") or 0)
-        write_status(rid, state="running", started=time.time(), attempts=attempts + 1)
         body = json.loads((d / "request.json").read_text())
         req = parse_request(body)
-        src = Source(req)
+        client, threads = get_ncbi_client(), int(settings.NCBI_WORKERS)
+        if lane_of(first) == USER_KEY:
+            api_key = seq_keys.load(rid)
+            if api_key is None:
+                raise SeqError("ncbi_key_lost", "the server restarted and no longer holds your NCBI "
+                               "API key; ask for the download again with the key", status=409)
+            client, threads = client.with_key(api_key), int(settings.NCBI_USER_KEY_WORKERS)
+        src = None
         try:
+            src = Source(req)
             total = (read_status(rid) or {}).get("total")
 
             def progress(done: int, total_: int | None, counts: Counter) -> None:
@@ -131,23 +162,27 @@ def run_download(rid: str, *, interruptible: bool = False) -> None:
                 write_status(rid, state="running", done=done, total=total_ or total,
                              n_ok=counts.get("ok", 0), n_skipped=counts.get("skipped", 0))
 
-            result = run_export(req, src.items(), out_dir=d, total=total, progress=progress)
+            result = run_export(req, src.items(), out_dir=d, total=total, progress=progress,
+                                client=client, fetch_threads=threads)
             data_version = src.data_version
         finally:
-            src.close()
+            if src is not None:
+                src.close()
+            if client is not get_ncbi_client():
+                client.close()
         size = _gzip_fasta(d)
         write_status(rid, state="done", n_sequences=result.n_sequences, n_genes=result.n_genes,
                      n_skipped=result.n_skipped, reasons=result.reasons, size_bytes=size,
                      data_version=data_version, done=result.n_genes, error=None)
-        logger.info("download %s owner=%s genes=%d seqs=%d skipped=%d bytes=%d wall_s=%.1f "
-                    "waited_s=%.0f", rid, owner, result.n_genes, result.n_sequences,
+        logger.info("download %s owner=%s lane=%s genes=%d seqs=%d skipped=%d bytes=%d wall_s=%.1f "
+                    "waited_s=%.0f", rid, owner, lane_of(first), result.n_genes, result.n_sequences,
                     result.n_skipped, size, time.monotonic() - t0, waited)
     except Cancelled:
         charge = False
         shutil.rmtree(d, ignore_errors=True)
         logger.info("download %s cancelled", rid)
     except Interrupted:
-        charge = False
+        charge, keep_key = False, True
         # Not the download's fault: give the attempt back and keep its place in the queue.
         _drop_files(d)
         write_status(rid, state="queued", attempts=attempts, done=0, error=None)
@@ -163,6 +198,8 @@ def run_download(rid: str, *, interruptible: bool = False) -> None:
             "code": "download_failed", "status": 500,
             "message": "the download failed unexpectedly; ask for it again, or narrow the request"})
     finally:
+        if not keep_key:
+            seq_keys.drop(rid)
         if charge:
             try:
                 record_usage(owner, time.monotonic() - t0)
@@ -232,11 +269,71 @@ def _held() -> set[str]:
     return {rid for rid, t in _held_until.items() if t > now}
 
 
+@dataclass
+class _Running:
+    thread: threading.Thread
+    lane: str
+    key_id: str | None
+
+
+def _slots(lane: str) -> int:
+    return max(0, int(settings.DOWNLOADS_KEY_SLOTS if lane == USER_KEY
+                      else settings.DOWNLOADS_SERVER_SLOTS))
+
+
+def _run_one(rid: str, first: dict, stoppable: bool, finished: threading.Event) -> None:
+    try:
+        run_download(rid, interruptible=stoppable, claimed=first)
+    except Exception:                                       # noqa: BLE001
+        logger.exception("download %s: cannot record its outcome", rid)
+        _strike(rid)
+    else:
+        _strikes.pop(rid, None)
+        _held_until.pop(rid, None)
+    finally:
+        finished.set()
+
+
+def _fill(running: dict[str, _Running], stoppable: bool, finished: threading.Event,
+          passed: set[str]) -> int:
+    """Start queued downloads while their group has a free slot; returns how many were started."""
+    started = 0
+    for lane in (SERVER, USER_KEY):
+        while sum(r.lane == lane for r in running.values()) < _slots(lane):
+            if stoppable and _stop.is_set():
+                return started
+            busy = {r.key_id for r in running.values() if r.key_id}
+            rid = next_queued(exclude=_held() | passed | set(running), lane=lane, busy_keys=busy)
+            if rid is None:
+                break
+            try:
+                first = claim(rid)
+            except Exception:                               # noqa: BLE001
+                logger.exception("download %s: cannot start it", rid)
+                _strike(rid)
+                passed.add(rid)
+                continue
+            if first is None:                               # cancelled or changed meanwhile
+                passed.add(rid)
+                continue
+            if lane_of(first) != lane:                      # it changed group just now: next look
+                write_status(rid, state="queued", attempts=int(first.get("attempts") or 0))
+                passed.add(rid)
+                continue
+            thread = threading.Thread(target=_run_one, args=(rid, first, stoppable, finished),
+                                      name=f"download-{rid[:8]}", daemon=True)
+            running[rid] = _Running(thread, lane, first.get("key_id"))
+            thread.start()
+            started += 1
+    return started
+
+
 def run_pending_once(*, stoppable: bool = False) -> int:
-    """Take the lock, run every queued download (least-served client first). Returns how many were run.
+    """Take the lock and run queued downloads, filling the slots of both groups (least-served client
+    first), until nothing runs and nothing can start. Returns how many were run.
 
     With ``stoppable`` the call is the runner thread's: it ends when :func:`stop_runner` is called,
-    and puts the download it is running back in the queue.
+    and puts the downloads it is running back in the queue.
     """
     path = _lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -246,22 +343,29 @@ def run_pending_once(*, stoppable: bool = False) -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return 0                                    # another worker is the runner right now
+        running: dict[str, _Running] = {}
+        finished = threading.Event()
         try:
             recover_orphans()
-            while not (stoppable and _stop.is_set()):
-                rid = next_queued(exclude=_held())
-                if rid is None:
+            last_purge = time.monotonic()
+            passed: set[str] = set()
+            while True:
+                finished.clear()
+                for rid in [r for r, job in running.items() if not job.thread.is_alive()]:
+                    del running[rid]
+                ran += _fill(running, stoppable, finished, passed)
+                passed.clear()
+                if not running:
                     break
-                try:
-                    run_download(rid, interruptible=stoppable)
-                except Exception:                                   # noqa: BLE001
-                    logger.exception("download %s: cannot record its outcome", rid)
-                    _strike(rid)
-                else:
-                    _strikes.pop(rid, None)
-                    _held_until.pop(rid, None)
-                ran += 1
+                finished.wait(float(settings.DOWNLOADS_POLL_S))
+                if time.monotonic() - last_purge > PURGE_EVERY_S:
+                    purge_expired()
+                    last_purge = time.monotonic()
         finally:
+            # Never give up the lock while a download of ours still runs: the next runner would
+            # take it for an orphan.
+            for job in running.values():
+                job.thread.join()
             fcntl.flock(lock, fcntl.LOCK_UN)
     return ran
 

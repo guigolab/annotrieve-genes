@@ -23,10 +23,12 @@ from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from services import seq_keys
 from settings import settings
 
 _ID = re.compile(r"^[0-9a-f]{20}$")
 DAY_S = 24 * 3600
+SERVER, USER_KEY = "server", "user_key"          # the two groups of runner slots
 
 
 def stale_after_s() -> float:
@@ -90,7 +92,12 @@ def fasta_path(result_id: str) -> Path:
     return result_dir(result_id) / "result.fa.gz"
 
 
+def lane_of(status: dict | None) -> str:
+    return USER_KEY if status and status.get("lane") == USER_KEY else SERVER
+
+
 def remove(result_id: str) -> None:
+    seq_keys.drop(result_id)
     shutil.rmtree(result_dir(result_id), ignore_errors=True)
 
 
@@ -163,7 +170,21 @@ def purge_expired() -> int:
         if old:
             shutil.rmtree(d, ignore_errors=True)
             removed += 1
+    _drop_unused_keys()
     return removed
+
+
+def _drop_unused_keys() -> None:
+    """Forget keys whose download is gone or over (normally the runner has done it already)."""
+    for rid in seq_keys.stored_ids():
+        st = read_status(rid, _raw=True)
+        if st is None or st.get("state") not in ("queued", "running"):
+            # A key is stored just before its status is written: give a new one a minute.
+            try:
+                if time.time() - (seq_keys.key_dir() / rid).stat().st_mtime > 60:
+                    seq_keys.drop(rid)
+            except OSError:
+                pass
 
 
 class Refused(Exception):
@@ -183,13 +204,14 @@ def entries() -> list[tuple[Path, dict | None]]:
 
 
 def queue_position(result_id: str) -> int | None:
-    """1 = next to run (or running). None when the download is not waiting."""
+    """1 = next to run in its group of slots. None when the download is not waiting."""
     me = read_status(result_id)
     if not me or me.get("state") != "queued":
         return None
-    queued = [(_pick_key(st, d.name, _usage_cache()), d.name)
-              for d, st in entries() if st and st.get("state") == "queued"]
-    return sorted(queued).index((_pick_key(me, result_id, _usage_cache()), result_id)) + 1
+    usage = _usage_cache()
+    queued = [(_pick_key(st, d.name, usage), d.name) for d, st in entries()
+              if st and st.get("state") == "queued" and lane_of(st) == lane_of(me)]
+    return sorted(queued).index((_pick_key(me, result_id, usage), result_id)) + 1
 
 
 @contextmanager
@@ -212,25 +234,43 @@ def admission_lock() -> Iterator[None]:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def admit(owner: str, size: int = 0) -> None:
+def active_downloads(owner: str, lane: str, ents=None) -> int:
+    return sum(1 for _d, st in (entries() if ents is None else ents)
+               if st and st.get("owner") == owner and st.get("state") in ("queued", "running")
+               and lane_of(st) == lane)
+
+
+def max_active(lane: str) -> int:
+    return int(settings.DOWNLOADS_KEY_IP_MAX_ACTIVE if lane == USER_KEY
+               else settings.SEQUENCES_IP_MAX_ACTIVE)
+
+
+def check_active(owner: str, lane: str, ents=None) -> None:
+    """Raise :class:`Refused` when the client has its share of this group waiting or running."""
+    limit = max_active(lane)
+    if limit <= 0:
+        return
+    active = active_downloads(owner, lane, ents)
+    if active >= limit:
+        which = "with your own NCBI key" if lane == USER_KEY else "without an NCBI key of your own"
+        raise Refused(429, "too_many_active_downloads",
+                      f"you already have {active} downloads {which} waiting or running; wait for "
+                      "one to finish", retry_after=30, active=active, limit=limit, lane=lane)
+
+
+def admit(owner: str, size: int = 0, lane: str = SERVER) -> None:
     """Check the client's limits and the capacity before a new download; raises :class:`Refused`.
 
-    A download that is admitted uses one place of the client's daily quota, unless it is small
-    (``size`` genes or sequences, at most ``DOWNLOADS_FREE_MAX_GENES``). Call it under
-    :func:`admission_lock`, together with :func:`enqueue`, so the counts it reads stay true.
+    A download that is admitted uses one place of the client's daily quota, unless it runs on the
+    client's own NCBI key or is small (``size`` genes or sequences, at most
+    ``DOWNLOADS_FREE_MAX_GENES``). Call it under :func:`admission_lock`, together with
+    :func:`enqueue`, so the counts it reads stay true.
     """
     purge_expired()
     ents = entries()
 
-    max_active = int(settings.SEQUENCES_IP_MAX_ACTIVE)
-    if max_active > 0:
-        active = sum(1 for _d, st in ents if st and st.get("owner") == owner
-                     and st.get("state") in ("queued", "running"))
-        if active >= max_active:
-            raise Refused(429, "too_many_active_downloads",
-                          f"you already have {active} downloads waiting or running; wait for one "
-                          "to finish", retry_after=30, active=active, limit=max_active)
-    free = 0 < size <= int(settings.DOWNLOADS_FREE_MAX_GENES)
+    check_active(owner, lane, ents)
+    free = lane == USER_KEY or 0 < size <= int(settings.DOWNLOADS_FREE_MAX_GENES)
     q = quota_status(owner)
     if not free and q["limit"] > 0 and q["used"] >= q["limit"]:
         wait = int(max(1, (q["resets_at"] or time.time() + DAY_S) - time.time()))
@@ -254,14 +294,29 @@ def admit(owner: str, size: int = 0) -> None:
         _quota_take(owner)
 
 
-def enqueue(result_id: str, body: dict, *, owner: str, total: int, data_version: str) -> dict:
-    """Store the request and put the download at the end of the queue."""
+def enqueue(result_id: str, body: dict, *, owner: str, total: int, data_version: str,
+            api_key: str | None = None, api_key_id: str | None = None) -> dict:
+    """Store the request and put the download at the end of the queue; with ``api_key`` in the
+    queue of the users' own keys (the key goes to RAM only, see ``seq_keys``)."""
     d = result_dir(result_id)
     d.mkdir(parents=True, exist_ok=True)
     _write_atomic(d / "request.json", json.dumps(body))
+    if api_key:
+        seq_keys.store(result_id, api_key)
+    else:
+        seq_keys.drop(result_id)
     return write_status(result_id, state="queued", seq=time.time_ns(), created=time.time(),
                         owner=owner, done=0, total=total, data_version=data_version, error=None,
-                        downloaded_at=None, attempts=0)
+                        downloaded_at=None, attempts=0,
+                        lane=USER_KEY if api_key else SERVER,
+                        key_id=api_key_id if api_key else None)
+
+
+def move_to_own_key(result_id: str, api_key: str, api_key_id: str) -> dict:
+    """A waiting download whose owner now brought a key: it changes queue. Call it under
+    :func:`admission_lock` after :func:`check_active`."""
+    seq_keys.store(result_id, api_key)
+    return write_status(result_id, lane=USER_KEY, key_id=api_key_id)
 
 
 def running_ids() -> list[str]:
@@ -280,8 +335,10 @@ def running_ids() -> list[str]:
     return out
 
 
-def next_queued(exclude: Collection[str] = ()) -> str | None:
-    """The queued download to run next, skipping the ids in ``exclude``.
+def next_queued(exclude: Collection[str] = (), lane: str | None = None,
+                busy_keys: Collection[str] = ()) -> str | None:
+    """The queued download to run next, skipping the ids in ``exclude``; with ``lane``, of that
+    group of slots only; never one whose key (``busy_keys``) is already running a download.
 
     Fair order: the client that used the least runner time recently goes first; among equals the
     lowest ``seq`` (oldest). With ``DOWNLOADS_FAIR_WINDOW_S`` = 0 it is plain oldest first.
@@ -289,7 +346,9 @@ def next_queued(exclude: Collection[str] = ()) -> str | None:
     usage = _usage_cache()
     best: tuple | None = None
     for d, st in entries():
-        if st and st.get("state") == "queued" and d.name not in exclude:
+        if (st and st.get("state") == "queued" and d.name not in exclude
+                and (lane is None or lane_of(st) == lane)
+                and not (st.get("key_id") and st["key_id"] in busy_keys)):
             key = (_pick_key(st, d.name, usage), d.name)
             if best is None or key < best:
                 best = key

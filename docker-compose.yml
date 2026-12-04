@@ -75,7 +75,14 @@ services:
       - ANNOTATIONS_DIR=/data/annotations
       # Host root the index was harvested with (gff_path = this + bgzip_path); remapped onto /data/annotations.
       - ANNOTATIONS_GFF_PATH_PREFIX=${ANNOTATIONS_DATA_PATH:-/data/annotrieve/files}
-      - NCBI_WORKERS=4
+      - NCBI_WORKERS=16         # fetch threads of one download
+      # Requests per second of our NCBI key, shared by the running downloads (0 = 9). Set 27 only
+      # once NCBI has raised the key to 30.
+      - NCBI_RATE_PER_S=${NCBI_RATE_PER_S:-0}
+      # Downloads at once: on our key, and on keys users bring (kept in /dev/shm until they end).
+      - DOWNLOADS_SERVER_SLOTS=3
+      - DOWNLOADS_KEY_SLOTS=3
+      - DOWNLOADS_KEY_IP_MAX_ACTIVE=3
       - NCBI_PROCESSES=2        # only used if the shared rate file cannot be opened
       - PYTHONPATH=/home/appuser
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}

@@ -94,7 +94,7 @@ def create_app() -> FastAPI:
             "`GET /distributions/{taxid}/points` (one dot per annotation).\n"
             "- **downloads**: `/downloads` (queue a CDS, transcript or protein FASTA for up to "
             "1,000 genes, poll it, fetch the gzipped file; `?dry_run=true` estimates), "
-            "`/downloads/quota`, and `/transcripts` and `/genes/{locus_ref}/transcripts` (which transcripts a request would pick).\n"
+            "`/downloads/quota`, optionally with your own NCBI API key, and `/transcripts` and `/genes/{locus_ref}/transcripts` (which transcripts a request would pick).\n"
             "- **annotations**: per-annotation genes and cross-references (legacy shard-backed)."
         ),
         openapi_tags=[
@@ -126,7 +126,7 @@ def create_app() -> FastAPI:
         allow_origins=allowed_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS", "HEAD"],
-        allow_headers=["Content-Type", "Accept", "Cache-Control"],
+        allow_headers=["Content-Type", "Accept", "Cache-Control", "X-NCBI-API-Key"],
         expose_headers=[
             "Content-Length",
             "Content-Type",

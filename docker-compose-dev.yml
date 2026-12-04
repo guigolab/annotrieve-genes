@@ -30,7 +30,7 @@ services:
     environment:
       - GENE_CORPUS_DIR=/data/gene_corpus
       - ANNOTATIONS_DIR=/data/annotations
-      - NCBI_WORKERS=1
+      - NCBI_WORKERS=8
       - PYTHONPATH=/home/appuser
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}
       - TMPDIR=/tmp
