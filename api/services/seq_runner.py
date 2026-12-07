@@ -71,6 +71,8 @@ STOP_WAIT_S = 20.0          # how long stop_runner waits for the running downloa
 
 _strikes: dict[str, int] = {}
 _held_until: dict[str, float] = {}      # id -> time.monotonic() before which it is not taken
+_active: set[str] = set()               # downloads running in this process
+_active_lock = threading.Lock()
 
 
 class Cancelled(Exception):
@@ -120,7 +122,7 @@ def claim(rid: str) -> dict | None:
         if not st or st.get("state") != "queued":
             return None
         write_status(rid, state="running", started=time.time(),
-                     attempts=int(st.get("attempts") or 0) + 1)
+                     attempts=int(st.get("attempts") or 0) + 1, shutdown_at=None)
         return st
 
 
@@ -194,6 +196,15 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
         _record_failure(rid, {"code": code, "message": str(exc),
                               "status": getattr(exc, "status", 422)})
     except Exception as exc:                                        # noqa: BLE001
+        if interruptible and _stop.is_set():
+            # Whatever broke while the worker stops (a client closed under us, a pool shut down)
+            # is the shutdown's doing, not the download's: queue it again.
+            charge, keep_key = False, True
+            _drop_files(d)
+            write_status(rid, state="queued", attempts=attempts, done=0, error=None)
+            logger.info("download %s put back in the queue: the worker is stopping (%s: %s)",
+                        rid, type(exc).__name__, exc)
+            return
         logger.exception("download %s failed", rid)
         # The cause stays in the log: the status is shown to whoever holds the download id.
         _record_failure(rid, {
@@ -229,9 +240,12 @@ def recover_orphans() -> int:
         try:
             d = result_dir(rid)
             st = read_status(rid, _raw=True) or {}
+            attempts = int(st.get("attempts") or 0)
+            if st.get("shutdown_at"):
+                attempts = max(0, attempts - 1)    # stopped on purpose: not the download's fault
             if (d / "cancel").exists():
                 shutil.rmtree(d, ignore_errors=True)
-            elif int(st.get("attempts") or 0) >= MAX_ATTEMPTS:
+            elif attempts >= MAX_ATTEMPTS:
                 logger.error("download %s was running when its worker stopped %d times: failed",
                              rid, MAX_ATTEMPTS)
                 _record_failure(rid, {"code": "download_lost", "status": 500,
@@ -239,7 +253,8 @@ def recover_orphans() -> int:
                                                  f"{MAX_ATTEMPTS} times; narrow the request"})
             else:
                 _drop_files(d)                     # partial output of the lost run
-                write_status(rid, state="queued", done=0, error=None)
+                write_status(rid, state="queued", done=0, error=None, attempts=attempts,
+                             shutdown_at=None)
                 logger.warning("download %s was left running by a stopped worker: queued again",
                                rid)
                 queued += 1
@@ -284,6 +299,8 @@ def _slots(lane: str) -> int:
 
 
 def _run_one(rid: str, first: dict, stoppable: bool, finished: threading.Event) -> None:
+    with _active_lock:
+        _active.add(rid)
     try:
         run_download(rid, interruptible=stoppable, claimed=first)
     except Exception:                                       # noqa: BLE001
@@ -293,6 +310,8 @@ def _run_one(rid: str, first: dict, stoppable: bool, finished: threading.Event) 
         _strikes.pop(rid, None)
         _held_until.pop(rid, None)
     finally:
+        with _active_lock:
+            _active.discard(rid)
         finished.set()
 
 
@@ -398,9 +417,32 @@ def start_runner() -> None:
     _thread.start()
 
 
-def stop_runner() -> None:
+def request_stop() -> None:
+    """Ask the running downloads to step aside now (from a signal handler: no waiting here)."""
+    _stop.set()
+
+
+def stop_runner() -> bool:
+    """Stop the runner thread; True when it ended (nothing of ours runs any more).
+
+    A download still running after ``STOP_WAIT_S`` is marked ``shutdown_at``: the process is about
+    to end, and the next runner then queues it again without counting the attempt against it.
+    """
     global _thread
     _stop.set()
+    stopped = True
     if _thread is not None:
         _thread.join(timeout=STOP_WAIT_S)
+        stopped = not _thread.is_alive()
+    with _active_lock:
+        left = sorted(_active)
+    for rid in left:
+        try:
+            write_status(rid, shutdown_at=time.time())
+        except Exception:                                           # noqa: BLE001
+            logger.exception("download %s: cannot mark it as stopped by the shutdown", rid)
+    if left:
+        logger.warning("downloads still running at shutdown, queued again by the next runner: %s",
+                       ", ".join(left))
     _thread = None
+    return stopped and not left

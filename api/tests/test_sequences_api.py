@@ -853,13 +853,14 @@ def test_a_stopping_worker_puts_its_download_back_in_the_queue(seq_client, monke
     rid = _queued(client)
     seq = read_status(rid)["seq"]
 
-    def export_then_stop(req, items, *, out_dir, total, progress):
+    def export_then_stop(req, items, *, out_dir, total, progress, **_):
         (out_dir / "result.fa.part").write_text(">partial\n")
         seq_runner._stop.set()                              # the worker is told to stop mid-run
         progress(1, total, Counter())
         raise AssertionError("progress should have interrupted the export")
 
     monkeypatch.setattr(seq_runner, "run_export", export_then_stop)
+    seq_runner._stop.clear()                                # _queued stopped the runner thread
     seq_runner.run_pending_once(stoppable=True)
     st = read_status(rid)
     assert st["state"] == "queued" and st["seq"] == seq and st["attempts"] == 0
@@ -953,3 +954,69 @@ def test_a_download_with_a_strike_waits_before_the_next_try(seq_client, monkeypa
     monkeypatch.setattr(seq_runner, "write_status", real)
     seq_runner._held_until.clear()
     seq_runner._strikes.clear()
+
+
+def test_any_error_while_the_worker_stops_requeues_instead_of_failing(seq_client, monkeypatch):
+    from services import seq_runner
+    from services.seq_results import read_status
+    client, _ = seq_client
+    rid = _queued(client)
+
+    def export_with_closed_client(*a, **k):
+        seq_runner._stop.set()                          # shutdown began, the client was closed
+        raise RuntimeError("Cannot send a request, as the client has been closed.")
+
+    monkeypatch.setattr(seq_runner, "run_export", export_with_closed_client)
+    seq_runner._stop.clear()                                # _queued stopped the runner thread
+    seq_runner.run_pending_once(stoppable=True)
+    st = read_status(rid)
+    assert st["started"]                                    # it did run
+    assert st["state"] == "queued" and st["attempts"] == 0 and st["error"] is None
+
+
+def test_a_download_stopped_by_a_shutdown_gets_its_attempt_back(seq_client):
+    import time as _time
+    from services import seq_runner
+    from services.seq_results import read_status, write_status
+    client, _ = seq_client
+    rid = _queued(client)
+    # Third run cut by a deploy (stop_runner marked it): not a download that kills its worker.
+    write_status(rid, state="running", attempts=seq_runner.MAX_ATTEMPTS, shutdown_at=_time.time())
+    assert seq_runner.run_pending_once() == 1
+    st = read_status(rid)
+    assert st["state"] == "done" and st["attempts"] == seq_runner.MAX_ATTEMPTS
+    assert st["shutdown_at"] is None
+
+
+def test_stop_runner_marks_what_still_runs_and_says_so(seq_client):
+    from services import seq_runner
+    from services.seq_results import read_status, write_status
+    client, _ = seq_client
+    rid = _queued(client)
+    write_status(rid, state="running", attempts=1)
+    seq_runner._active.add(rid)                         # a download thread that did not stop
+    try:
+        assert seq_runner.stop_runner() is False        # the NCBI client must stay open
+    finally:
+        seq_runner._active.discard(rid)
+    assert read_status(rid)["shutdown_at"]
+    assert seq_runner.stop_runner() is True
+
+
+def test_a_stop_signal_starts_stopping_the_downloads_at_once(monkeypatch):
+    import signal
+    import main as main_mod
+    from services import seq_runner
+    seen = []
+    old = signal.signal(signal.SIGTERM, lambda signum, frame: seen.append(signum))
+    old_int = signal.getsignal(signal.SIGINT)
+    seq_runner._stop.clear()
+    try:
+        main_mod._stop_downloads_on_signal()
+        main_mod._stop_downloads_on_signal()            # installing twice does not chain twice
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        assert seq_runner._stop.is_set() and seen == [signal.SIGTERM]
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        signal.signal(signal.SIGINT, old_int)
+        seq_runner._stop.clear()

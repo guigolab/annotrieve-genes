@@ -25,6 +25,34 @@ _TRANSIENT_SQLITE = ("disk i/o error", "unable to open database file", "database
 configure_logging()
 
 
+def _stop_downloads_on_signal() -> None:
+    """Start stopping the downloads as soon as the worker is told to stop.
+
+    The server finishes its open responses before the lifespan shutdown runs, which can take longer
+    than the time the worker is given; the downloads use that time to step aside instead.
+    """
+    import signal
+    import threading
+    if threading.current_thread() is not threading.main_thread():
+        return
+    from services.seq_runner import request_stop
+    for sig in (signal.SIGTERM, signal.SIGINT):        # SIGQUIT is the quick stop: no grace
+        prev = signal.getsignal(sig)
+        if getattr(prev, "_stops_downloads", False):
+            continue
+
+        def handler(signum, frame, prev=prev):
+            request_stop()
+            if callable(prev):
+                prev(signum, frame)
+            elif prev == signal.SIG_DFL:
+                signal.signal(signum, signal.SIG_DFL)
+                signal.raise_signal(signum)
+
+        handler._stops_downloads = True
+        signal.signal(sig, handler)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Re-run after worker boot — gunicorn may have reconfigured logging.
@@ -49,9 +77,12 @@ async def lifespan(_app: FastAPI):
     from services.seq_runner import start_runner, stop_runner
     if settings.SEQUENCES_RESULTS_DIR:
         start_runner()               # this worker's share of the one downloads queue
+        _stop_downloads_on_signal()
     yield
-    stop_runner()
-    close_ncbi_client()
+    if stop_runner():
+        close_ncbi_client()
+    # else a download thread still uses the shared client: closing it would fail that download
+    # instead of letting the next runner queue it again; the process ends anyway.
 
 
 def _validation_message(errors: list[dict]) -> str:

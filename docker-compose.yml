@@ -34,6 +34,9 @@ services:
       dockerfile: api/Dockerfile
     container_name: annotrieve-xrefs-api
     restart: always
+    # Time to stop: running downloads step aside at once and go back to the queue; open responses
+    # get up to gunicorn's --graceful-timeout (50 s). Docker's default 10 s would kill them first.
+    stop_grace_period: 60s
     # Hard memory limit for the whole container (both workers, /dev/shm and child processes);
     # memswap_limit equal to mem_limit = no swap.
     mem_limit: 2g
