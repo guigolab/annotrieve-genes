@@ -77,7 +77,8 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -223,6 +224,9 @@ def load_report(conn: sqlite3.Connection, report: Path, files_root: str) -> dict
             "database_mismatch": st.database_mismatch}
 
 
+META_PENDING_DROP = "pending_large_drop"   # manifest meta: a large drop no run has published yet
+
+
 def large_drop_warning(cat: dict, max_drop: float) -> str | None:
     """A warning when the report lost more than ``max_drop`` of the previous one's annotations.
     The drop is mirrored all the same: Annotrieve's production catalogue is the authority."""
@@ -365,14 +369,7 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         args.report_file = args.report_file.resolve()
     per_gff = work / "per_gff"
     out_dir = work / "serve"
-    # Before any SQLite or temp-file use; child steps inherit TMPDIR / SQLITE_TMPDIR.
-    scratch = use_scratch_dir(default_scratch(work))
-    left = clear_scratch(scratch)
-    if left:
-        _log(f"removed {len(left)} scratch leftovers of an earlier stopped run: "
-             f"{', '.join(sorted(left)[:10])}{' ...' if len(left) > 10 else ''}")
     sync_dir = out_dir / "sync"
-    sync_dir.mkdir(parents=True, exist_ok=True)
     manifest = out_dir / "manifest.sqlite"
     w = ["--work-dir", str(work)]
     report: dict = {"started_at": _utc(), "outcome": None, "steps": {}}
@@ -387,6 +384,15 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
     staged: Path | None = None
     warnings: list[str] = []
     try:
+        # Inside the try: an unreachable work area (NFS gone) is a failed run with a report.
+        # Before any SQLite or temp-file use; child steps inherit TMPDIR / SQLITE_TMPDIR.
+        scratch = use_scratch_dir(default_scratch(work))
+        left = clear_scratch(scratch)
+        if left:
+            _log(f"removed {len(left)} scratch leftovers of an earlier stopped run: "
+                 f"{', '.join(sorted(left)[:10])}{' ...' if len(left) > 10 else ''}")
+        sync_dir.mkdir(parents=True, exist_ok=True)
+
         # 1. catalogue
         step("catalogue")
         rep_file = args.report_file or fetch_report(args.api_base, sync_dir / "report.tsv", args.timeout)
@@ -398,8 +404,21 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
                  f"changed {cat['changed']:,}")
             drop = large_drop_warning(cat, args.warn_drop)
             if drop:
-                warnings.append(drop)
-                _log(f"warning: {drop}")
+                pending = {"removed": cat["removed"], "previous": cat["previous_rows"],
+                           "warning": drop}
+                conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) "
+                             "DO UPDATE SET value=excluded.value",
+                             (META_PENDING_DROP, json.dumps(pending)))
+                conn.commit()
+            else:
+                # A run after the drop compares with the already loaded report: the drop is
+                # kept from the run that saw it until one publishes.
+                pending = _pending_drop(conn)
+            if pending:
+                report["large_drop"] = {"removed": pending["removed"],
+                                        "previous": pending["previous"]}
+                warnings.append(pending["warning"])
+                _log(f"warning: {pending['warning']}")
 
             # 2. harvest
             step("harvest")
@@ -503,27 +522,27 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
             _log(f"published v{dv} ({meta['n_annotations']} annotations); was "
                  f"{live.name if live else 'nothing'}")
 
-        # 8. cleanup. The new version is live already: a failure here is a warning, not a
-        # failed sync (what is left is tried again next time).
+        # 8. cleanup. The new version is live already: any failure here, a stop included, is
+        # a warning, not a failed sync (what is left is tried again next time).
         step("cleanup")
         n_before = len(warnings)
         report["removed_shards"], report["removed_versions"] = [], []
         try:
             conn = open_manifest(manifest)
             try:
+                if "large_drop" in report:        # this run serves the drop: no longer pending
+                    conn.execute("DELETE FROM meta WHERE key = ?", (META_PENDING_DROP,))
+                    conn.commit()
                 report["removed_shards"] = remove_absent_shards(conn, per_gff, args.remove_after,
                                                                 warnings)
             finally:
                 conn.close()
-        except (OSError, sqlite3.Error) as exc:
-            warnings.append(f"shard removal: {type(exc).__name__}: {exc}")
-        # Only after a publish: an unchanged sync keeps the version a rollback would use.
-        if report["outcome"] == "published":
-            try:
+            # Only after a publish: an unchanged sync keeps the version a rollback would use.
+            if report["outcome"] == "published":
                 report["removed_versions"] = prune_versions(
                     out_dir, {f"v{dv}"} | ({live.name} if live else set()), warnings)
-            except OSError as exc:
-                warnings.append(f"version pruning: {type(exc).__name__}: {exc}")
+        except (Exception, KeyboardInterrupt) as exc:
+            warnings.append(f"cleanup stopped: {type(exc).__name__}: {exc}")
         for w_ in warnings[n_before:]:
             _log(f"cleanup warning: {w_}")
         _log(f"cleanup: {len(report['removed_shards'])} shards, versions {report['removed_versions'] or 'none'}")
@@ -549,16 +568,36 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         report["finished_at"] = _utc()
         for name, s in report["steps"].items():
             s.setdefault("finished_at", report["finished_at"])
-        stamp = report["started_at"].replace(":", "").replace("-", "")
-        _write_json(sync_dir / f"{stamp}.json", report)
-        _keep_last_reports(sync_dir, args.keep_reports)
-        status = {k: report.get(k) for k in ("started_at", "finished_at", "outcome", "failed_step",
-                                               "error", "warnings", "data_version",
-                                               "previous_version")}
-        if "catalogue" in report:
-            status["catalogue"] = {k: report["catalogue"][k] for k in ("rows", "added", "removed", "changed")}
-        _write_json(out_dir / STATUS_FILE, status)
+        try:
+            write_run_report(out_dir, report, args.keep_reports)
+        except OSError as exc:      # the scheduler notices the missing report (no fast relaunch)
+            report["report_error"] = f"{type(exc).__name__}: {exc}"
+            _log(f"could not write the run's report: {exc}")
     return report
+
+
+def _pending_drop(conn: sqlite3.Connection) -> dict | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (META_PENDING_DROP,)).fetchone()
+    try:
+        data = json.loads(row[0]) if row else None
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and {"removed", "previous", "warning"} <= data.keys() else None
+
+
+def write_run_report(out_dir: Path, report: dict, keep_reports: int) -> None:
+    """``serve/sync/<UTC time>.json`` (the last ``keep_reports`` kept) and ``sync_status.json``."""
+    sync_dir = out_dir / "sync"
+    sync_dir.mkdir(parents=True, exist_ok=True)
+    stamp = report["started_at"].replace(":", "").replace("-", "")
+    _write_json(sync_dir / f"{stamp}.json", report)
+    _keep_last_reports(sync_dir, keep_reports)
+    status = {k: report.get(k) for k in ("started_at", "finished_at", "outcome", "failed_step",
+                                           "error", "warnings", "large_drop", "data_version",
+                                           "previous_version")}
+    if "catalogue" in report:
+        status["catalogue"] = {k: report["catalogue"][k] for k in ("rows", "added", "removed", "changed")}
+    _write_json(out_dir / STATUS_FILE, status)
 
 
 # --------------------------------------------------------------------------
@@ -618,24 +657,40 @@ def _runs_since(out_dir: Path, since: datetime) -> int:
     return n
 
 
+@dataclass(frozen=True)
+class Attempt:
+    """A sync the scheduler started that left no report (killed, or the work area unwritable)."""
+    started: datetime
+    finished: datetime
+    failed: bool
+
+
 def next_run(now: datetime, out_dir: Path, weekday: int | None, hour: int,
-             minute: int) -> datetime:
+             minute: int, unreported: Sequence[Attempt] = ()) -> datetime:
     """When the scheduler starts its next sync (``now`` or earlier: at once).
 
     The slot's sync runs at the slot, or at once if the container was down then. A sync that failed
     (Annotrieve unreachable, a redeploy, a crashed step) is tried again ``RETRY_AFTER`` after it
     ended, up to ``MAX_RETRIES`` times before the next slot. With no sync on record, the next slot.
+    ``unreported``: this scheduler's runs that wrote no report count as runs too, so a sync
+    that dies before writing one is not started again at once, over and over.
     """
     slot = latest_slot(now, weekday, hour, minute)
     upcoming = next_slot(now, weekday, hour, minute)
+    attempts = list(unreported)
     last = _last_status(out_dir)
-    if last is None:
+    if last is not None:
+        started = _when(last["started_at"])
+        attempts.append(Attempt(started, _when(last.get("finished_at")) or started,
+                                last.get("outcome") == "failed"))
+    if not attempts:
         return upcoming
-    started = _when(last["started_at"])
-    if started < slot:
+    latest = max(attempts, key=lambda a: a.started)
+    if latest.started < slot:
         return now                                            # missed the slot
-    if last.get("outcome") == "failed" and _runs_since(out_dir, slot) <= MAX_RETRIES:
-        retry = (_when(last.get("finished_at")) or started) + RETRY_AFTER
+    tries = _runs_since(out_dir, slot) + sum(a.started >= slot for a in unreported)
+    if latest.failed and tries <= MAX_RETRIES:
+        retry = latest.finished + RETRY_AFTER
         if retry < upcoming:
             return max(now, retry.astimezone(now.tzinfo))
     return upcoming
@@ -690,9 +745,12 @@ def schedule_loop(args, argv: list[str], *, clock: Callable[[], float] = time.ti
     _log(f"schedule: {every} {args.at} {args.timezone}; last sync "
          + (f"{last['started_at']} ({last.get('outcome')})" if last else "none recorded"))
     runs = 0
+    unreported: list[Attempt] = []
     while not state["stop"]:
         now = datetime.fromtimestamp(clock(), tz)
-        target = next_run(now, out_dir, weekday, hour, minute)
+        week_ago = now - timedelta(days=8)
+        unreported = [a for a in unreported if a.started >= week_ago]
+        target = next_run(now, out_dir, weekday, hour, minute, unreported)
         if target > now:
             _log(f"schedule: next sync {target.isoformat()}")
             while not state["stop"] and clock() < target.timestamp():
@@ -701,15 +759,42 @@ def schedule_loop(args, argv: list[str], *, clock: Callable[[], float] = time.ti
                 break
         else:
             _log("schedule: running now (missed slot or retry due)")
+        started = datetime.fromtimestamp(int(clock()), timezone.utc)   # reports have whole seconds
         state["proc"] = launch(child)
         code = state["proc"].wait()
         state["proc"] = None
         _log(f"schedule: sync exited {code}")
+        last = _last_status(out_dir)
+        if last is None or _when(last["started_at"]) < started:
+            finished = datetime.fromtimestamp(clock(), timezone.utc)
+            _log("schedule: the sync wrote no report")
+            if not _report_lost_run(out_dir, started, finished, code, args.keep_reports):
+                unreported.append(Attempt(started, finished, code != 0))
         runs += 1
         if max_runs is not None and runs >= max_runs:
             break
     _log("schedule: stopped")
     return 0
+
+
+def _report_lost_run(out_dir: Path, started: datetime, finished: datetime, code: int,
+                     keep: int) -> bool:
+    """Write the report a sync that died could not write (so ``/health`` shows it). False when
+    that fails too; a run that succeeded without a report is left to the in-memory record."""
+    if code == 0:
+        return False
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    try:
+        write_run_report(out_dir, {
+            "started_at": started.strftime(fmt), "finished_at": finished.strftime(fmt),
+            "outcome": "failed", "failed_step": "start", "steps": {},
+            "error": f"the sync exited {code} without writing its report (killed, or the work "
+                     "area could not be written)"}, keep)
+        return True
+    except OSError as exc:
+        _log(f"schedule: cannot write a report either ({exc}); next try in "
+             f"{RETRY_AFTER.total_seconds() / 3600:g} h")
+        return False
 
 
 def build_parser() -> argparse.ArgumentParser:

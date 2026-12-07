@@ -49,7 +49,16 @@ def _last_sync() -> dict | None:
         return None
     if not isinstance(data, dict):
         return None
-    return {k: data[k] for k in _SYNC_KEYS if data.get(k) is not None}
+    out = {k: data[k] for k in _SYNC_KEYS if data.get(k) is not None}
+    # Public: counts only, never the warning or error text (it can hold server paths).
+    warnings = data.get("warnings")
+    if isinstance(warnings, list) and warnings:
+        out["n_warnings"] = len(warnings)
+    drop = data.get("large_drop")
+    if (isinstance(drop, dict) and isinstance(drop.get("removed"), int)
+            and isinstance(drop.get("previous"), int)):
+        out["large_drop"] = {"removed": drop["removed"], "previous": drop["previous"]}
+    return out
 
 
 def _corpus_counts(conn: sqlite3.Connection) -> dict | None:

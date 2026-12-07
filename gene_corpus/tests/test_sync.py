@@ -712,3 +712,95 @@ def test_a_failing_build_cannot_remove_the_rollback_version(env):
     back, _ = run_sync(env, ["a0", "a1"], Fake(work, fail="build"))   # a build would fail
     assert back["outcome"] == "published" and rollback.is_dir()
     assert current(work) == rollback.name
+
+
+# --- audit fixes: no relaunch loop, a stop in cleanup, the drop kept until published -------------
+
+def _crashing_loop(tmp_path, monkeypatch, *, writable=True, runs=6):
+    """Yesterday's sync is the last report; every sync started now dies without writing one."""
+    serve = tmp_path / "serve"
+    serve.mkdir(parents=True, exist_ok=True)
+    (serve / "sync_status.json").write_text(json.dumps(
+        {"started_at": "2026-12-06T06:00:05Z", "finished_at": "2026-12-06T06:30:00Z",
+         "outcome": "published"}))
+    if not writable:
+        def no_write(*a, **k):
+            raise OSError(5, "Input/output error")
+        monkeypatch.setattr(sync_mod, "write_run_report", no_write)
+    clock = {"t": _dt(2026, 12, 7, 9, 0, tzinfo=MADRID).timestamp()}
+    launched = []
+
+    class Dies:
+        def wait(self):
+            clock["t"] += 2
+            return 1
+
+        def poll(self):
+            return 1
+
+    def launch(a):
+        launched.append(_dt.fromtimestamp(clock["t"], MADRID).strftime("%d %H:%M"))
+        return Dies()
+
+    argv = ["--daily", "--work-dir", str(tmp_path), "--files-root", "/f"]
+    sync_mod.schedule_loop(sync_mod.build_parser().parse_args(argv), argv,
+                           clock=lambda: clock["t"], sleep=lambda s: clock.__setitem__("t", clock["t"] + s),
+                           launch=launch, max_runs=runs)
+    return launched
+
+
+@pytest.mark.parametrize("writable", [True, False])
+def test_a_sync_that_dies_without_a_report_is_not_started_again_at_once(tmp_path, monkeypatch,
+                                                                         writable):
+    launched = _crashing_loop(tmp_path, monkeypatch, writable=writable)
+    # the slot's run, three retries 6 h apart, then the next day's slot and its first retry
+    assert launched == ["07 09:00", "07 15:00", "07 21:00", "08 03:00", "08 07:00", "08 13:00"]
+    status = json.loads((tmp_path / "serve" / "sync_status.json").read_text())
+    if writable:          # the scheduler wrote the report the sync could not: /health shows it
+        assert status["outcome"] == "failed" and status["failed_step"] == "start"
+        assert "without writing its report" in status["error"]
+    else:
+        assert status["outcome"] == "published"
+
+
+def test_an_unusable_work_area_is_a_failed_run_not_a_crash(tmp_path):
+    work = tmp_path / "corpus"
+    work.write_text("not a directory")                            # every path under it fails
+    args = sync_mod.build_parser().parse_args([
+        "--work-dir", str(work), "--files-root", "/files", "--report-file", str(tmp_path / "r.tsv"),
+        "--lock-file", str(tmp_path / "lock")])
+    rep = sync_mod.sync(args, run=lambda m, a: pytest.fail("no step may run"))
+    assert rep["outcome"] == "failed" and rep["failed_step"] == "start"
+    assert "report_error" in rep                                  # and the scheduler is told
+
+
+def test_a_stop_during_cleanup_keeps_the_published_outcome(env, monkeypatch):
+    work, _ = env
+    run_sync(env, ["a0", "a1"])
+
+    def stopped(*a, **k):
+        raise sync_mod.Interrupted("stopped by signal SIGTERM")
+
+    monkeypatch.setattr(sync_mod, "prune_versions", stopped)
+    rep, _ = run_sync(env, ["a0"])
+    assert rep["outcome"] == "published" and served_ids(work) == {"a0"}
+    assert any("cleanup stopped: Interrupted" in w for w in rep["warnings"])
+
+
+def test_a_large_drop_stays_reported_until_a_run_publishes_it(tmp_path):
+    work = tmp_path / "corpus"
+    ids = [f"a{i}" for i in range(10)]
+    for aid in ids:
+        shard(work / "per_gff", aid)
+    env = (work, tmp_path)
+    run_sync(env, ids)
+    failed, _ = run_sync(env, ids[:3], Fake(work, fail="build"))
+    assert failed["outcome"] == "failed" and failed["large_drop"] == {"removed": 7, "previous": 10}
+    retry, _ = run_sync(env, ids[:3])                              # compares with the loaded report
+    assert retry["catalogue"]["removed"] == 0
+    assert retry["outcome"] == "published" and retry["large_drop"] == {"removed": 7, "previous": 10}
+    assert any("lost 7 of the previous 10" in w for w in retry["warnings"])
+    status = json.loads((work / "serve" / "sync_status.json").read_text())
+    assert status["large_drop"] == {"removed": 7, "previous": 10}
+    later, _ = run_sync(env, ids[:3])
+    assert "large_drop" not in later

@@ -293,6 +293,20 @@ def test_health_reports_the_last_weekly_sync(presence_client) -> None:
     assert "sync" not in client.get("/health").json()
 
 
+def test_health_shows_a_large_drop_and_the_warning_count_not_their_text(presence_client) -> None:
+    import json
+
+    client, root = presence_client
+    (root / "sync_status.json").write_text(json.dumps({
+        "started_at": "2026-12-08T06:00:01Z", "outcome": "published",
+        "warnings": ["the report lost 700 of the previous 1,000 annotations ...",
+                     "shard removal: OSError: /data/gene_corpus/per_gff/x busy"],
+        "large_drop": {"removed": 700, "previous": 1000}}))
+    sync = client.get("/health").json()["sync"]
+    assert sync["n_warnings"] == 2 and sync["large_drop"] == {"removed": 700, "previous": 1000}
+    assert "warnings" not in sync and "/data" not in json.dumps(sync)
+
+
 def test_health_fails_when_nothing_is_published(presence_client) -> None:
     client, root = presence_client
     (root / "current").unlink()
