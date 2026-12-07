@@ -74,11 +74,15 @@ async def lifespan(_app: FastAPI):
             await run_in_threadpool(presence_reader)
         except Exception:  # not published yet: /health reports it
             pass
+    from helpers.presence import start_version_watcher, stop_version_watcher
+    if presence_enabled():
+        start_version_watcher()      # the HTTP cache's 304s never wait for a request thread
     from services.seq_runner import start_runner, stop_runner
     if settings.SEQUENCES_RESULTS_DIR:
         start_runner()               # this worker's share of the one downloads queue
         _stop_downloads_on_signal()
     yield
+    stop_version_watcher()
     if stop_runner():
         close_ncbi_client()
     # else a download thread still uses the shared client: closing it would fail that download

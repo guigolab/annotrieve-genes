@@ -90,3 +90,38 @@ def test_gffread_child_is_limited(monkeypatch):
     big = subprocess.run([sys.executable, "-c", "x = bytearray(400 * 1024 * 1024)"],
                          preexec_fn=gr.limit_child, capture_output=True)
     assert big.returncode != 0 and b"MemoryError" in big.stderr
+
+
+def test_the_watcher_thread_keeps_the_version_fresh_and_304s_need_no_request_thread(
+        presence_client, monkeypatch):  # noqa: F811
+    import os
+    import shutil
+    import sqlite3
+    import time
+
+    import helpers.http_cache as hc
+    client, root = presence_client
+    assert presence_mod.version_watcher_running()                 # started by the lifespan
+    monkeypatch.setattr(presence_mod, "VERSION_REFRESH_S", 0.05)
+    etag = client.get("/hits", params={"names": "tp53"}).headers["etag"]
+
+    def no_thread(*a, **k):
+        raise AssertionError("a request thread was used for the version check")
+
+    monkeypatch.setattr(hc, "run_in_threadpool", no_thread)
+    time.sleep(0.2)
+    for _ in range(5):
+        assert client.get("/hits", params={"names": "tp53"},
+                          headers={"If-None-Match": etag}).status_code == 304
+    (root / "v2").mkdir()
+    shutil.copy(root / "v1" / "presence.sqlite", root / "v2" / "presence.sqlite")
+    conn = sqlite3.connect(root / "v2" / "presence.sqlite")
+    conn.execute("UPDATE meta SET value='def456' WHERE key='data_version'")
+    conn.commit()
+    conn.close()
+    (root / "next").symlink_to("v2")
+    os.replace(root / "next", root / "current")
+    deadline = time.monotonic() + 5
+    while presence_mod.current_data_version() != "def456" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert presence_mod.current_data_version() == "def456"        # no request needed

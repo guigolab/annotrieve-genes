@@ -51,7 +51,47 @@ _PEEKED: dict[Path, str] = {}               # version directory -> its data_vers
 
 
 def data_version_check_due() -> bool:
-    return time.monotonic() - _VERSION_CHECKED >= VERSION_REFRESH_S
+    """True when a request has to refresh the version itself: the watcher thread is not running
+    (or has fallen behind) and the last look is older than ``VERSION_REFRESH_S``."""
+    return time.monotonic() - _VERSION_CHECKED >= (
+        3 * VERSION_REFRESH_S if version_watcher_running() else VERSION_REFRESH_S)
+
+
+_WATCHER: threading.Thread | None = None
+_WATCHER_STOP = threading.Event()
+
+
+def version_watcher_running() -> bool:
+    return _WATCHER is not None and _WATCHER.is_alive()
+
+
+def start_version_watcher() -> None:
+    """Refresh the data version every ``VERSION_REFRESH_S`` in a thread of its own, so the HTTP
+    cache middleware never needs a threadpool slot for it (a 304 does not wait behind busy
+    request threads)."""
+    global _WATCHER
+    if version_watcher_running():
+        return
+    _WATCHER_STOP.clear()
+
+    def run() -> None:
+        while not _WATCHER_STOP.is_set():
+            try:
+                refresh_data_version()
+            except Exception:  # noqa: BLE001 - keep watching; requests fall back if it dies
+                _LOG.exception("data version refresh failed")
+            _WATCHER_STOP.wait(VERSION_REFRESH_S)
+
+    _WATCHER = threading.Thread(target=run, name="data-version-watcher", daemon=True)
+    _WATCHER.start()
+
+
+def stop_version_watcher() -> None:
+    global _WATCHER
+    _WATCHER_STOP.set()
+    if _WATCHER is not None:
+        _WATCHER.join(timeout=5)
+    _WATCHER = None
 
 
 def refresh_data_version() -> None:

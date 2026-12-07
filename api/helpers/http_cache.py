@@ -29,7 +29,8 @@ class DataVersionCache:
                 or not scope["path"].startswith(_PREFIXES)):
             return await self.app(scope, receive, send)
         if data_version_check_due():
-            # File access (network drive): off the event loop, and only every few seconds.
+            # The watcher thread keeps the version fresh; only without it does a request look
+            # (file access on the network drive: off the event loop, every few seconds at most).
             await run_in_threadpool(refresh_data_version)
         version = current_data_version()
         if not version:
