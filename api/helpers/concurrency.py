@@ -36,6 +36,16 @@ def hits_slot(*, blocking: bool = False) -> Iterator[None]:
         _HITS_SEMAPHORE.release()
 
 
+def acquire_hits_slot() -> None:
+    """Take a /hits slot (non-blocking) for a streamed answer; release with ``release_hits_slot``."""
+    if not _HITS_SEMAPHORE.acquire(blocking=False):
+        raise BusyError("too many concurrent hits requests")
+
+
+def release_hits_slot() -> None:
+    _HITS_SEMAPHORE.release()
+
+
 def acquire_loci_slot() -> None:
     """Take a /loci slot (non-blocking); the caller must call ``release_loci_slot``."""
     if not _LOCI_SEMAPHORE.acquire(blocking=False):

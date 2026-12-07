@@ -21,7 +21,7 @@ from helpers.name_category import NAME_CATEGORIES, classify_name
 from helpers.names import normalize_name_token, parse_exact_name
 from helpers.pagination import MAX_NAMES_GET, MAX_PREFIX_EXPAND, MIN_PREFIX_LEN
 
-MAX_EXPANDED_NAMES = 2000
+MAX_EXPANDED_NAMES = 500         # names after prefix expansion, over all terms (memory: names x hits)
 _SCAN_LIMIT = 5000                    # rows read from name_dict before a prefix is called too broad
 _TERM_FIELDS = ("q", "exclude", "categories", "split")
 _IN_CHUNK = 900

@@ -5,14 +5,14 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from helpers.concurrency import BusyError, hits_slot
+from helpers.concurrency import BusyError, GuardedBody, acquire_hits_slot, release_hits_slot
 from helpers.cursor import QueryError
 from helpers.errors import error_detail, http_for_query_error
 from helpers.presence import presence_reader
 from helpers.pagination import MAX_NAMES_GET, MAX_NAMES_POST
 from helpers.strict import reject_unknown_params
 from services.hits_formats import stream_hits_tsv
-from services.presence_hits import list_name_hits_presence, render_hits_json
+from services.presence_hits import hits_records, render_hits_json
 
 router = APIRouter()
 
@@ -58,8 +58,11 @@ def _busy_response() -> JSONResponse:
     )
 
 
-def _run(*, names, terms=None, include_taxids, exclude_taxids, alias, sources, min_matched, shape, fmt, max_names):
-    """One search for GET and POST; returns a JSON-able dict or a streaming TSV response."""
+def _run(*, names, terms=None, include_taxids, exclude_taxids, alias, sources, min_matched, shape, fmt, max_names,
+         on_stream_end=None):
+    """One search for GET and POST; returns a JSON response or a streaming TSV response.
+
+    ``on_stream_end`` runs once a TSV stream is over (read to the end, failed, or dropped)."""
     fmt = (fmt or "json").strip().lower()
     if fmt not in _FORMATS:
         raise QueryError("format must be json or tsv", code="invalid_format", value=fmt)
@@ -73,10 +76,32 @@ def _run(*, names, terms=None, include_taxids, exclude_taxids, alias, sources, m
         # JSON is joined from pieces written once per data version: little memory, little CPU.
         return Response(render_hits_json(reader, names, terms=terms, shape=shape, **args),
                         media_type="application/json")
-    result = list_name_hits_presence(reader, names, terms=terms, shape="records", **args)
+    head, records = hits_records(reader, names, terms=terms, **args)
+    body = stream_hits_tsv(head, records)
+    if on_stream_end is not None:
+        body = GuardedBody(body, on_stream_end)
     return StreamingResponse(
-        stream_hits_tsv(result), media_type="text/tab-separated-values; charset=utf-8",
-        headers={"X-Data-Version": str(result["data_version"])})
+        body, media_type="text/tab-separated-values; charset=utf-8",
+        headers={"X-Data-Version": str(head["data_version"])})
+
+
+def _gated(**kwargs):
+    """Run one search holding a /hits slot; a TSV answer keeps it until its stream ends."""
+    try:
+        acquire_hits_slot()
+    except BusyError:
+        return _busy_response()
+    handed_off = False
+    try:
+        # A TSV search result stays in memory while the client reads: it stays in flight.
+        resp = _run(on_stream_end=release_hits_slot, **kwargs)
+        handed_off = isinstance(resp, StreamingResponse)
+        return resp
+    except QueryError as exc:
+        raise http_for_query_error(exc) from exc
+    finally:
+        if not handed_off:
+            release_hits_slot()
 
 
 @router.get("/hits")
@@ -129,27 +154,15 @@ def get_hits(
     answer says which one you got.
     """
     reject_unknown_params(request, _GET_PARAMS)
-    try:
-        with hits_slot():
-            return _run(names=names, include_taxids=include_taxids, exclude_taxids=exclude_taxids,
-                        alias=alias, sources=sources, min_matched=min_matched, shape=shape,
-                        fmt=format, max_names=MAX_NAMES_GET)
-    except BusyError:
-        return _busy_response()
-    except QueryError as exc:
-        raise http_for_query_error(exc) from exc
+    return _gated(names=names, include_taxids=include_taxids, exclude_taxids=exclude_taxids,
+                  alias=alias, sources=sources, min_matched=min_matched, shape=shape,
+                  fmt=format, max_names=MAX_NAMES_GET)
 
 
 @router.post("/hits")
 def post_hits(body: HitsSearchBody):
     """Presence search for a larger name list (JSON body). Prefer GET when ≤200."""
-    try:
-        with hits_slot():
-            return _run(names=body.names, terms=body.terms, include_taxids=body.include_taxids,
-                        exclude_taxids=body.exclude_taxids, alias=body.alias, sources=body.sources,
-                        min_matched=body.min_matched, shape=body.shape, fmt=body.format,
-                        max_names=MAX_NAMES_POST)
-    except BusyError:
-        return _busy_response()
-    except QueryError as exc:
-        raise http_for_query_error(exc) from exc
+    return _gated(names=body.names, terms=body.terms, include_taxids=body.include_taxids,
+                  exclude_taxids=body.exclude_taxids, alias=body.alias, sources=body.sources,
+                  min_matched=body.min_matched, shape=body.shape, fmt=body.format,
+                  max_names=MAX_NAMES_POST)

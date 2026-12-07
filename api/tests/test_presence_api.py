@@ -352,3 +352,66 @@ def test_coverage_rejects_bad_taxids(presence_client) -> None:
     client, _ = presence_client
     assert client.get("/coverage?taxids=x").status_code == 422
     assert client.get("/coverage").status_code == 422
+
+
+def test_tsv_keeps_its_hits_slot_until_the_stream_ends(presence_client, monkeypatch) -> None:
+    import threading
+    from helpers import concurrency
+    from routers import hits as hits_router
+    monkeypatch.setattr(concurrency, "_HITS_SEMAPHORE", threading.Semaphore(1))
+    args = dict(names="tp53", include_taxids=None, exclude_taxids=None, alias=None, sources=None,
+                min_matched=None, shape=None, max_names=200)
+    tsv = hits_router._gated(fmt="tsv", **args)
+    assert tsv.status_code == 200
+    busy = hits_router._gated(fmt="json", **args)            # the TSV result is still held
+    assert busy.status_code == 503
+    import anyio
+
+    async def drain():
+        return "".join([chunk async for chunk in tsv.body_iterator])
+
+    body = anyio.run(drain)
+    assert body.splitlines()[-1] == "#end rows=3 complete=true"
+    assert hits_router._gated(fmt="json", **args).status_code == 200
+
+
+def test_a_tsv_stream_dropped_before_reading_frees_its_slot(presence_client, monkeypatch) -> None:
+    import threading
+    from helpers import concurrency
+    from routers import hits as hits_router
+    monkeypatch.setattr(concurrency, "_HITS_SEMAPHORE", threading.Semaphore(1))
+    args = dict(names="tp53", include_taxids=None, exclude_taxids=None, alias=None, sources=None,
+                min_matched=None, shape=None, max_names=200)
+    tsv = hits_router._gated(fmt="tsv", **args)
+    del tsv                                                   # client gone before the first row
+    import gc
+    gc.collect()
+    assert hits_router._gated(fmt="json", **args).status_code == 200
+
+
+def test_prefixes_expand_to_at_most_500_names_in_total(tmp_path, monkeypatch) -> None:
+    import sys
+    import settings as settings_mod
+    from helpers import presence as presence_mod
+    from main import create_app
+    from services.terms import MAX_EXPANDED_NAMES
+    assert MAX_EXPANDED_NAMES == 500
+    many = {f"slc{i:03d}": ([1], []) for i in range(300)}
+    many.update({f"znf{i:03d}": ([2], []) for i in range(300)})
+    monkeypatch.setattr(sys.modules[__name__], "NAMES", many)
+    root = tmp_path / "serve"
+    (root / "v1").mkdir(parents=True)
+    build_presence(root / "v1" / "presence.sqlite")
+    (root / "current").symlink_to("v1")
+    monkeypatch.setattr(settings_mod.settings, "PRESENCE_DIR", str(root))
+    presence_mod.close_presence()
+    try:
+        with TestClient(create_app()) as client:
+            one = client.post("/hits", json={"terms": [{"q": "slc*", "split": True}]})
+            assert one.status_code == 200 and len(one.json()["terms"]) == 300
+            both = client.post("/hits", json={"terms": [{"q": "slc*", "split": True},
+                                                        {"q": "znf*", "split": True}]})
+            assert both.status_code == 422
+            assert both.json()["detail"]["code"] == "prefix_too_broad"
+    finally:
+        presence_mod.close_presence()

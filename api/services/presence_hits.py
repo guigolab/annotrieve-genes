@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 from helpers.cursor import QueryError
@@ -294,6 +294,43 @@ def _search(
     return _Search(base, n_terms, ann_matched, ann_alias, ords, facets, store)
 
 
+def _record(h: _Search, o: int) -> dict:
+    """One ``shape=records`` result (built when it is written, never all at once for TSV)."""
+    aid, taxid, source, date, asm, org, acc, gff = h.store.rec[o]
+    matched = sorted(h.ann_matched.get(o, []))
+    matched_set = set(matched)
+    return {
+        "annotation_id": aid, "organism_name": org, "taxid": taxid,
+        "assembly_accession": acc, "assembly_name": asm,
+        "source": SOURCE_LABELS.get(source), "release_date": date,
+        "n_matched": len(matched), "n_terms": h.n_terms, "matched": matched,
+        "alias_only": sorted(h.ann_alias.get(o, [])),
+        "missing": [i for i in range(h.n_terms) if i not in matched_set],
+        "download_url": download_url(gff),
+    }
+
+
+def hits_records(
+    reader,
+    names: str | Sequence[str] | None = None,
+    *,
+    terms: Sequence | None = None,
+    include_taxids=None,
+    exclude_taxids=None,
+    alias: str | None = "suggest",
+    max_names: int = MAX_NAMES_GET,
+    sources=None,
+    min_matched=None,
+) -> tuple[dict, Iterator[dict]]:
+    """``(head, records)``: the ``shape=records`` answer without its results list, and the results
+    one at a time, so a TSV stream holds one row (plus the search itself), not every record."""
+    h = _search(reader, names, terms=terms, include_taxids=include_taxids,
+                exclude_taxids=exclude_taxids, alias=alias, max_names=max_names,
+                sources=sources, min_matched=min_matched)
+    head = {**h.base, "shape": "records", "total": len(h.ords), "facets": h.facets}
+    return head, (_record(h, o) for o in h.ords)
+
+
 def list_name_hits_presence(
     reader,
     names: str | Sequence[str] | None = None,
@@ -314,20 +351,7 @@ def list_name_hits_presence(
                 sources=sources, min_matched=min_matched)
     rec = h.store.rec
     if shape == "records":
-        results = []
-        for o in h.ords:
-            aid, taxid, source, date, asm, org, acc, gff = rec[o]
-            matched = sorted(h.ann_matched.get(o, []))
-            matched_set = set(matched)
-            results.append({
-                "annotation_id": aid, "organism_name": org, "taxid": taxid,
-                "assembly_accession": acc, "assembly_name": asm,
-                "source": SOURCE_LABELS.get(source), "release_date": date,
-                "n_matched": len(matched), "n_terms": h.n_terms, "matched": matched,
-                "alias_only": sorted(h.ann_alias.get(o, [])),
-                "missing": [i for i in range(h.n_terms) if i not in matched_set],
-                "download_url": download_url(gff),
-            })
+        results = [_record(h, o) for o in h.ords]
         return {**h.base, "shape": shape, "total": len(results), "facets": h.facets,
                 "results": results}
     rows = []

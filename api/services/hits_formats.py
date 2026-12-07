@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 TSV_COLUMNS = [
     "annotation_id", "organism_name", "taxid", "assembly_accession", "assembly_name", "source",
@@ -20,8 +20,11 @@ def _cell(v) -> str:
     return str(v).replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
 
-def stream_hits_tsv(result: dict) -> Iterator[str]:
-    """``result`` is a ``shape=records`` answer of ``list_name_hits_presence``."""
+def stream_hits_tsv(result: dict, records: Iterable[dict] | None = None) -> Iterator[str]:
+    """``result`` is a ``shape=records`` answer of ``list_name_hits_presence``, or its head (no
+    ``results``) with the records given one at a time in ``records`` (``hits_records``)."""
+    if records is None:
+        records = result["results"]
     terms = [t["input"] for t in result["terms"]]
 
     def names(indices) -> str:
@@ -37,7 +40,7 @@ def stream_hits_tsv(result: dict) -> Iterator[str]:
     n = 0
     batch: list[str] = []  # the response is pulled from a worker thread: many rows per hop
     try:
-        for r in result["results"]:
+        for r in records:
             vals = dict(r)
             vals["matched_terms"] = names(r["matched"])
             vals["alias_only_terms"] = names(r["alias_only"])
