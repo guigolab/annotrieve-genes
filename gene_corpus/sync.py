@@ -15,7 +15,8 @@ open directly in the API. Steps of one sync, each logged to stderr:
 
 1. catalogue  Fetch Annotrieve's report (kept as ``serve/sync/report.tsv``) and load it: the
               report wins for taxid, organism, assembly, release date, lineage and GFF path.
-              Added / removed / changed are counted against last week's report.
+              Added / removed / changed are counted against last week's report; a report that
+              lacks more than ``--max-shrink`` (10%) of them is refused (``--allow-shrink``).
 2. harvest    Catalogue annotations of an indexed source (Ensembl, GenBank, RefSeq) whose
               shard file is missing: new ones, ones removed earlier and come back, and any
               whose shard was lost. Failures are logged and retried next week.
@@ -24,12 +25,12 @@ open directly in the API. Steps of one sync, each logged to stderr:
               Shards never change after harvest (the id is the md5 of the GFF), so the others
               are not re-read. A manual ``harvest --force`` needs a manual ``sidecars`` run.
               The catalogue is re-applied at the end.
-4. absence    ``missing_syncs`` + 1 for every annotation not in the catalogue, 0 for the others.
+4. absence    ``missing_syncs`` + 1 (once per ISO week) for every annotation not in the catalogue, 0 for the others.
 5. predict    The ``data_version`` of the inputs. Equal to the published one: nothing to build
               (outcome ``unchanged``; missing loci files of the current version are built).
 6. stage      ``build --no-publish``, ``loci`` and ``loci-ref`` into ``serve/v<data_version>/``.
 7. publish    Check the three files agree, then switch ``serve/current`` once.
-8. cleanup    Shards missing from ``--remove-after`` syncs in a row (default 4) are deleted and
+8. cleanup    Shards missing for ``--remove-after`` weeks in a row (default 4) are deleted and
               their rows marked ``removed`` (the ordinal is kept). After a publish, version
               directories other than the new current and the one it replaced are deleted.
 
@@ -197,9 +198,11 @@ def fetch_report(api_base: str, dest: Path, timeout: float) -> Path:
     return dest
 
 
-def load_report(conn: sqlite3.Connection, report: Path, files_root: str) -> dict:
+def load_report(conn: sqlite3.Connection, report: Path, files_root: str,
+                max_removed: float | None = None) -> dict:
     with report.open(encoding="utf-8") as fh:
-        st = load_catalogue(conn, (line.rstrip("\r\n") for line in fh), files_root=files_root)
+        st = load_catalogue(conn, (line.rstrip("\r\n") for line in fh), files_root=files_root,
+                            max_removed=max_removed)
     return {"rows": st.rows, "added": st.added, "removed": st.removed, "changed": st.changed,
             "added_ids": st.added_ids, "removed_ids": st.removed_ids,
             "matched_annotations": st.matched_annotations, "catalogue_only": st.catalogue_only,
@@ -241,19 +244,32 @@ def remove_building_files(out_dir: Path) -> list[str]:
     return gone
 
 
-def record_absence(conn: sqlite3.Connection, today: str) -> int:
-    """Count one more sync without each annotation the catalogue lacks; return how many."""
-    conn.execute("UPDATE annotation SET missing_syncs = 0, missing_since = NULL WHERE in_catalogue = 1")
-    cur = conn.execute(
+def iso_week(t: float | None = None) -> str:
+    """``2026-W50``: absence is counted at most once per week, however many syncs run in it."""
+    y, w, _ = datetime.fromtimestamp(time.time() if t is None else t, timezone.utc).isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def record_absence(conn: sqlite3.Connection, today: str, week: str | None = None) -> int:
+    """Count one more week without each annotation the catalogue lacks; return how many lack it.
+
+    Retries and manual runs in the same week count once, so ``--remove-after`` is a number of
+    weeks, not of runs."""
+    week = week or iso_week()
+    conn.execute("UPDATE annotation SET missing_syncs = 0, missing_since = NULL, "
+                 "missing_week = NULL WHERE in_catalogue = 1")
+    conn.execute(
         "UPDATE annotation SET missing_syncs = missing_syncs + 1, "
-        "missing_since = COALESCE(missing_since, ?) WHERE in_catalogue = 0 AND status != ?",
-        (today, STATUS_REMOVED))
+        "missing_since = COALESCE(missing_since, ?), missing_week = ? "
+        "WHERE in_catalogue = 0 AND status != ? AND missing_week IS NOT ?",
+        (today, week, STATUS_REMOVED, week))
     conn.commit()
-    return cur.rowcount
+    return conn.execute("SELECT COUNT(*) FROM annotation WHERE in_catalogue = 0 AND status != ?",
+                        (STATUS_REMOVED,)).fetchone()[0]
 
 
 def remove_absent_shards(conn: sqlite3.Connection, per_gff: Path, remove_after: int) -> list[str]:
-    """Delete the shards missing from ``remove_after`` syncs in a row; mark the rows removed."""
+    """Delete the shards missing for ``remove_after`` weeks in a row; mark the rows removed."""
     removed = []
     rows = conn.execute(
         "SELECT ord, annotation_id FROM annotation WHERE in_catalogue = 0 AND status != ? "
@@ -333,7 +349,9 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         rep_file = args.report_file or fetch_report(args.api_base, sync_dir / "report.tsv", args.timeout)
         conn = open_manifest(manifest)
         try:
-            report["catalogue"] = load_report(conn, rep_file, str(args.files_root))
+            report["catalogue"] = load_report(
+                conn, rep_file, str(args.files_root),
+                max_removed=None if args.allow_shrink else args.max_shrink)
             cat = report["catalogue"]
             _log(f"catalogue: {cat['rows']:,} rows; added {cat['added']:,}, removed {cat['removed']:,}, "
                  f"changed {cat['changed']:,}")
@@ -377,7 +395,8 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         step("absence")
         conn = open_manifest(manifest)
         try:
-            report["absent_annotations"] = record_absence(conn, time.strftime("%Y-%m-%d"))
+            report["absent_annotations"] = record_absence(conn, time.strftime("%Y-%m-%d"),
+                                                          iso_week())
         finally:
             conn.close()
 
@@ -618,7 +637,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="use a saved report instead of fetching one (testing, replays)")
     ap.add_argument("--timeout", type=float, default=600.0, help="report download timeout (s)")
     ap.add_argument("--remove-after", type=int, default=4,
-                    help="delete a shard after this many syncs in a row without it (default 4)")
+                    help="delete a shard after this many weeks in a row without it (default 4)")
+    ap.add_argument("--max-shrink", type=float, default=0.10,
+                    help="refuse a report that lacks more than this share of last week's "
+                         "annotations (default 0.10)")
+    ap.add_argument("--allow-shrink", action="store_true",
+                    help="accept a report that lost more than --max-shrink (after checking it)")
     ap.add_argument("--harvest-workers", type=int, default=1, choices=(1, 2))
     ap.add_argument("--memory-flush-units", type=int, default=200_000,
                     help="harvest locus window (lower = less memory; default 200000)")

@@ -13,7 +13,7 @@ Work is split so it can run in parallel without SQLite write contention:
 * ``record_result`` (the single manifest-owning process): register the annotation
   and store the outcome.
 
-Weekly sync (``gene_corpus.sync``) counts, per annotation, how many syncs in a row did not
+Weekly sync (``gene_corpus.sync``) counts, per annotation, how many weeks in a row its sync did not
 find it in Annotrieve's catalogue (``missing_syncs``, since ``missing_since``); after
 4 of them (``sync --remove-after``) its shard is deleted and the row is marked ``removed`` (the
 ordinal stays reserved; the same annotation_id coming back is harvested again under it).
@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS annotation (
     status TEXT NOT NULL,
     error TEXT,
     missing_syncs INTEGER NOT NULL DEFAULT 0,
-    missing_since TEXT
+    missing_since TEXT,
+    missing_week TEXT
 );
 CREATE INDEX IF NOT EXISTS annotation_status ON annotation(status);
 
@@ -119,6 +120,7 @@ CREATE TABLE IF NOT EXISTS lineage (
 _ADDED_COLUMNS = (
     ("missing_syncs", "INTEGER NOT NULL DEFAULT 0"),
     ("missing_since", "TEXT"),
+    ("missing_week", "TEXT"),       # ISO week of the last absence counted (once per week)
 )
 
 

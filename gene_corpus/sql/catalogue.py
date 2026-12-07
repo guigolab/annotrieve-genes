@@ -39,6 +39,10 @@ class CatalogueError(Exception):
     """The report is unreachable, malformed or lacks required columns."""
 
 
+class CatalogueShrunk(CatalogueError):
+    """The report lost more annotations than allowed at once; the previous catalogue is kept."""
+
+
 @dataclass
 class CatalogueStats:
     rows: int = 0
@@ -109,12 +113,17 @@ def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
 
 
 def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str], *,
-                   files_root: str | None = None) -> CatalogueStats:
+                   files_root: str | None = None,
+                   max_removed: float | None = None) -> CatalogueStats:
     """
     Replace the ``catalogue`` table with the report rows, then apply it to the manifest:
     the report's metadata overwrites the shard's, ``in_catalogue`` is set and ``lineage``
     rebuilt for registered annotations. ``files_root`` (the GFF files root the report's
     ``bgzip_path`` is relative to) is stored and used for ``gff_path`` from then on.
+
+    ``max_removed`` (a fraction): a report without more than that share of the previous
+    report's annotations is refused (:class:`CatalogueShrunk`) and nothing changes, since a
+    catalogue that suddenly shrinks is more likely an Annotrieve fault than real removals.
     """
     reader = csv.reader(iter(lines), delimiter="\t", quoting=csv.QUOTE_NONE)
     try:
@@ -133,13 +142,13 @@ def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str], *,
     try:
         if files_root:
             _set_meta(conn, META_FILES_ROOT, str(files_root).rstrip("/"))
-        return _load(conn, reader, index, col)
+        return _load(conn, reader, index, col, max_removed)
     except CatalogueError:
         conn.rollback()           # keep the previous catalogue on a bad report
         raise
 
 
-def _load(conn, reader, index, col) -> CatalogueStats:
+def _load(conn, reader, index, col, max_removed: float | None = None) -> CatalogueStats:
     stats = CatalogueStats()
     # The previous report goes to an indexed table of the manifest (NFS), in this transaction:
     # no SQLite temp table, which would spill to the host's local disk.
@@ -178,6 +187,13 @@ def _load(conn, reader, index, col) -> CatalogueStats:
         raise CatalogueError("report has a header but no rows")
 
     _diff(conn, stats)
+    if max_removed is not None:
+        before = conn.execute("SELECT COUNT(*) FROM catalogue_prev").fetchone()[0]
+        if before and stats.removed > max_removed * before:
+            raise CatalogueShrunk(
+                f"the report lacks {stats.removed:,} of the previous {before:,} annotations "
+                f"({stats.removed / before:.0%}, more than {max_removed:.0%}); the previous "
+                f"catalogue is kept (first ids: {', '.join(stats.removed_ids[:5])})")
     conn.execute("DELETE FROM catalogue_prev")
     _set_meta(conn, META_LOADED_AT, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     _set_meta(conn, META_ROWS, str(stats.rows - stats.duplicate_ids - stats.skipped_blank_id))

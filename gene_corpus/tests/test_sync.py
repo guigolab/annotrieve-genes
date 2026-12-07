@@ -49,6 +49,13 @@ class Fake:
         return serve_build_main(args)
 
 
+@pytest.fixture(autouse=True)
+def _each_sync_in_its_own_week(monkeypatch):
+    """Absence counts once per ISO week; these tests run several "weekly" syncs in a row."""
+    weeks = iter(range(1, 10_000))
+    monkeypatch.setattr(sync_mod, "iso_week", lambda t=None: f"2026-W{next(weeks):04d}")
+
+
 @pytest.fixture
 def env(tmp_path):
     work = tmp_path / "corpus"
@@ -62,9 +69,11 @@ def run_sync(env, ids, fake=None, *extra):
     rep = tmp / "report.tsv"
     rep.write_text("\n".join([HEADER, *(row(a, db="Community" if a.startswith("c") else "RefSeq",
                                             bgzip=f"/10090/GCF_9/{a}.gff.gz") for a in ids)]) + "\n")
+    # Test catalogues are tiny (one id gone = 50%): the shrink guard has tests of its own.
+    guard = [] if "--max-shrink" in extra else ["--allow-shrink"]
     args = sync_mod.build_parser().parse_args([
         "--work-dir", str(work), "--files-root", "/files", "--report-file", str(rep),
-        "--sidecar-workers", "1", "--lock-file", str(tmp / "lock"), *extra])
+        "--sidecar-workers", "1", "--lock-file", str(tmp / "lock"), *guard, *extra])
     fake = fake or Fake(work)
     return sync_mod.sync(args, run=fake), fake
 
@@ -151,6 +160,36 @@ def test_gone_annotation_leaves_the_index_at_once_and_its_shard_after_four_syncs
     assert manifest(work).execute(
         "SELECT ord, status, missing_syncs FROM annotation WHERE annotation_id='a1'").fetchone() == \
         (ord_a1, "indexed", 0)
+
+
+def test_retries_in_one_week_count_absence_once(env, monkeypatch):
+    work, _ = env
+    run_sync(env, ["a0", "a1"])
+    monkeypatch.setattr(sync_mod, "iso_week", lambda t=None: "2026-W50")
+    for _ in range(5):                                       # failed-sync retries, manual runs
+        rep = run_sync(env, ["a0"])[0]
+        assert rep["absent_annotations"] == 1 and rep.get("removed_shards", []) == []
+    assert manifest(work).execute(
+        "SELECT missing_syncs FROM annotation WHERE annotation_id='a1'").fetchone()[0] == 1
+    assert (work / "per_gff" / "a1" / "genes.sqlite").is_file()
+
+
+def test_a_report_that_lost_too_many_annotations_is_refused(tmp_path):
+    work = tmp_path / "corpus"
+    ids = [f"a{i}" for i in range(20)]
+    for aid in ids:
+        shard(work / "per_gff", aid)
+    env = (work, tmp_path)
+    first = run_sync(env, ids, None, "--max-shrink", "0.10")[0]
+    assert first["outcome"] == "published"
+    ok = run_sync(env, ids[:18], None, "--max-shrink", "0.10")[0]       # 2 of 20: 10%, allowed
+    assert ok["outcome"] == "published"
+    bad = run_sync(env, ids[:12], None, "--max-shrink", "0.10")[0]      # 6 of 18: refused
+    assert bad["outcome"] == "failed" and bad["failed_step"] == "catalogue"
+    assert "more than 10%" in bad["error"] and current(work) == f"v{ok['data_version']}"
+    assert manifest(work).execute("SELECT COUNT(*) FROM catalogue").fetchone()[0] == 18
+    forced = run_sync(env, ids[:12])[0]                                 # --allow-shrink
+    assert forced["outcome"] == "published" and len(served_ids(work)) == 12
 
 
 def test_older_versions_are_pruned_keeping_current_and_previous(env):
