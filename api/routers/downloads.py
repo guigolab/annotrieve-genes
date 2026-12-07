@@ -443,8 +443,13 @@ def _build_plan(req: SeqRequest, src: Source, *, cap: int) -> dict:
             "plan_too_large", f"this covers at most {cap} genes; narrow the request",
             n_genes_at_least=counted.n_genes, max_genes=cap))
     genes, loci_out = [], []
-    with plan_resolver(req) as resolver:
-        _plan_genes(src, resolver, genes, loci_out)
+    try:
+        with plan_resolver(req, wait_s=float(settings.SEQUENCES_PLAN_INDEX_WAIT_S)) as resolver:
+            _plan_genes(src, resolver, genes, loci_out)
+    except TimeoutError:
+        # Every shared index is busy with running downloads: do not hold the request past nginx.
+        raise HTTPException(status_code=503, headers={"Retry-After": "5"}, detail=error_detail(
+            "plan_busy", "the GFF readers are busy with running downloads; retry shortly")) from None
     return {"data_version": src.data_version, "action": req.action.value,
             "n_genes": len(genes), "n_skipped": sum(g["status"] == "skipped" for g in genes),
             "genes": genes, "loci": loci_out}

@@ -112,6 +112,9 @@ class Settings:
     # and a dry run answers n_sequences null with a note.
     SEQUENCES_PRECOUNT_BUDGET_S: float = _env_float("SEQUENCES_PRECOUNT_BUDGET_S", 40.0)
     SEQUENCES_PLAN_MAX_GENES: int = _env_int("SEQUENCES_PLAN_MAX_GENES", 200)
+    # /transcripts waits at most this long for one of the open indexes it shares with the running
+    # downloads, per gene; past it, 503 plan_busy (nginx gives a request 60 s).
+    SEQUENCES_PLAN_INDEX_WAIT_S: float = _env_float("SEQUENCES_PLAN_INDEX_WAIT_S", 20.0)
     # Concurrent GFF-reading requests (/transcripts, the sequence count of POST /downloads) per
     # worker. Their open indexes come from the RESOLVE_WORKERS pool below, not on top of it.
     SEQUENCES_PLAN_MAX_INFLIGHT: int = _env_int("SEQUENCES_PLAN_MAX_INFLIGHT", 3)

@@ -272,14 +272,21 @@ class PooledResolver:
     downloads (``seq_slots``), so these requests open no indexes of their own. Get one from
     ``plan_resolver``."""
 
-    def __init__(self, req: SeqRequest, deadline: float | None = None) -> None:
+    def __init__(self, req: SeqRequest, deadline: float | None = None,
+                 wait_s: float | None = None) -> None:
         self.inner = GeneResolver(req.action.value, req.rule, req.buffer_bp, trim_on_evict=False)
         self._own = self.inner.tabix          # never opens anything: the borrowed one is used
         self.deadline = deadline
+        self.wait_s = wait_s
 
     def resolve(self, gene: Gene) -> Resolved:
-        """Raises ``TimeoutError`` when the deadline passes while waiting for an index."""
-        with shared.index(("plan", id(self)), self.deadline) as tabix:
+        """Raises ``TimeoutError`` when no index came free by the deadline, or within ``wait_s``
+        for this gene."""
+        deadline = self.deadline
+        if self.wait_s is not None:
+            mine = time.monotonic() + self.wait_s
+            deadline = mine if deadline is None else min(deadline, mine)
+        with shared.index(("plan", id(self)), deadline) as tabix:
             self.inner.tabix = tabix
             try:
                 return self.inner.resolve(gene)
@@ -288,9 +295,10 @@ class PooledResolver:
 
 
 @contextmanager
-def plan_resolver(req: SeqRequest, deadline: float | None = None) -> Iterator[PooledResolver]:
+def plan_resolver(req: SeqRequest, deadline: float | None = None,
+                  wait_s: float | None = None) -> Iterator[PooledResolver]:
     with shared.running():
-        resolver = PooledResolver(req, deadline)
+        resolver = PooledResolver(req, deadline, wait_s)
         try:
             yield resolver
         finally:
