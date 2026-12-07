@@ -9,6 +9,7 @@ gffread: ``SEQUENCES_GFFREAD_WORKERS`` children at once for all downloads togeth
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -45,11 +46,18 @@ class _Pool:
                         cache.close()
 
     @contextmanager
-    def index(self, who: object) -> Iterator[TabixCache]:
-        """One of the shared open-index places; ``who`` gets back its own when it is free."""
+    def index(self, who: object, deadline: float | None = None) -> Iterator[TabixCache]:
+        """One of the shared open-index places; ``who`` gets back its own when it is free.
+        ``deadline`` (``time.monotonic``): raise ``TimeoutError`` if none is free by then."""
         with self._cond:
             while not self._idle:
-                self._cond.wait()
+                if deadline is None:
+                    self._cond.wait()
+                    continue
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("no open-index place came free in time")
+                self._cond.wait(left)
             at = next((i for i, (last, _c) in enumerate(self._idle) if last == who), 0)
             _last, cache = self._idle.pop(at)
         try:

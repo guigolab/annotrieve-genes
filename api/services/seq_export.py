@@ -259,8 +259,11 @@ class PlanCount:
     n_sequences: int
     n_skipped: int
     reasons: dict[str, int]
-    #: False when the count stopped early (above the limit): the numbers are lower bounds.
+    #: False when the count stopped early (above the limit, or out of time): the numbers are
+    #: lower bounds.
     complete: bool
+    #: True when it stopped because its time budget ran out (not because of the limit).
+    timed_out: bool = False
 
 
 class PooledResolver:
@@ -269,12 +272,14 @@ class PooledResolver:
     downloads (``seq_slots``), so these requests open no indexes of their own. Get one from
     ``plan_resolver``."""
 
-    def __init__(self, req: SeqRequest) -> None:
+    def __init__(self, req: SeqRequest, deadline: float | None = None) -> None:
         self.inner = GeneResolver(req.action.value, req.rule, req.buffer_bp, trim_on_evict=False)
         self._own = self.inner.tabix          # never opens anything: the borrowed one is used
+        self.deadline = deadline
 
     def resolve(self, gene: Gene) -> Resolved:
-        with shared.index(("plan", id(self))) as tabix:
+        """Raises ``TimeoutError`` when the deadline passes while waiting for an index."""
+        with shared.index(("plan", id(self)), self.deadline) as tabix:
             self.inner.tabix = tabix
             try:
                 return self.inner.resolve(gene)
@@ -283,9 +288,9 @@ class PooledResolver:
 
 
 @contextmanager
-def plan_resolver(req: SeqRequest) -> Iterator[PooledResolver]:
+def plan_resolver(req: SeqRequest, deadline: float | None = None) -> Iterator[PooledResolver]:
     with shared.running():
-        resolver = PooledResolver(req)
+        resolver = PooledResolver(req, deadline)
         try:
             yield resolver
         finally:
@@ -293,22 +298,32 @@ def plan_resolver(req: SeqRequest) -> Iterator[PooledResolver]:
             release_memory()
 
 
-def count_plan(req: SeqRequest, items: Iterable[Item], limit: int) -> PlanCount:
+def count_plan(req: SeqRequest, items: Iterable[Item], limit: int,
+               budget_s: float | None = None) -> PlanCount:
     """
     Sequences the request would give and genes it would skip (with the reason), from the GFF
-    slices only (no network). Stops once the sequence count is above ``limit``. A gene that cannot
+    slices only (no network). Stops once the sequence count is above ``limit``, or after
+    ``budget_s`` seconds (``timed_out``; the export counts again as it runs). A gene that cannot
     be resolved gives none and is counted as skipped, as the export does later.
     """
+    deadline = None if budget_s is None else time.monotonic() + budget_s
     total = skipped = 0
     reasons: Counter = Counter()
-    complete = True
-    with plan_resolver(req) as resolver:
+    complete, timed_out = True, False
+    with plan_resolver(req, deadline) as resolver:
         for _ref, gene, reason in items:
+            if deadline is not None and time.monotonic() > deadline:
+                complete, timed_out = False, True
+                break
             if gene is None:
                 skipped += 1
                 reasons[reason or "unresolved"] += 1
                 continue
-            res = resolver.resolve(gene)
+            try:
+                res = resolver.resolve(gene)
+            except TimeoutError:
+                complete, timed_out = False, True
+                break
             if res.ok:
                 total += len(res.chosen)
                 if total > limit:
@@ -317,12 +332,7 @@ def count_plan(req: SeqRequest, items: Iterable[Item], limit: int) -> PlanCount:
             else:
                 skipped += 1
                 reasons[res.reason or "unresolved"] += 1
-    return PlanCount(total, skipped, dict(reasons), complete)
-
-
-def count_sequences(req: SeqRequest, items: Iterable[Item], limit: int) -> int:
-    """Sequences the request would give (see ``count_plan``); stops once above ``limit``."""
-    return count_plan(req, items, limit).n_sequences
+    return PlanCount(total, skipped, dict(reasons), complete, timed_out)
 
 
 def _row(*cols) -> str:

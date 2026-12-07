@@ -1150,3 +1150,46 @@ def test_a_gene_over_the_span_limit_is_skipped_before_its_gff_is_read(seq_client
     assert plan["n_genes"] == 5 and plan["n_skipped"] == 5
     assert {g["reason"] for g in plan["genes"]} == {"window_too_large"}
     assert "spans 51 bp" in plan["genes"][0]["message"]
+
+
+def test_a_sequence_count_out_of_time_queues_anyway_and_the_runner_enforces_the_cap(
+        seq_client, monkeypatch):
+    from services.seq_runner import run_pending_once, stop_runner
+    from settings import settings
+    client, _ = seq_client
+    monkeypatch.setattr(settings, "SEQUENCES_PRECOUNT_BUDGET_S", 0.0)     # no time to count
+    monkeypatch.setattr(settings, "SEQUENCES_MAX_SEQUENCES", 9)           # the request gives 10
+    many = {**TP53, "transcript": "all"}
+    est = estimate(client, many).json()
+    assert est["n_genes"] == 5 and est["n_sequences"] is None and est["n_skipped"] is None
+    assert est["over_limit"] is False and "stopped after 0 s" in est["note"]
+    stop_runner()
+    r = client.post("/downloads", json=many)
+    assert r.status_code == 202, r.text                                    # queued uncounted
+    assert run_pending_once() == 1
+    st = client.get(f"/downloads/{r.json()['id']}").json()
+    assert st["state"] == "failed" and st["error"]["code"] == "too_many_sequences"
+
+
+def test_a_count_within_its_budget_still_refuses_before_queueing(seq_client, monkeypatch):
+    from settings import settings
+    client, _ = seq_client
+    monkeypatch.setattr(settings, "SEQUENCES_MAX_SEQUENCES", 9)
+    est = estimate(client, {**TP53, "transcript": "all"}).json()
+    assert est["note"] is None and est["over_limit"] is True and est["n_sequences_at_least"] == 10
+    r = client.post("/downloads", json={**TP53, "transcript": "all"})
+    assert r.status_code == 413 and r.json()["detail"]["code"] == "too_many_sequences"
+
+
+def test_the_count_budget_also_bounds_the_wait_for_an_open_index(seq_client, monkeypatch):
+    from services.seq_slots import pool
+    from settings import settings
+    client, _ = seq_client
+    monkeypatch.setattr(settings, "SEQUENCES_RESOLVE_WORKERS", 1)
+    monkeypatch.setattr(settings, "SEQUENCES_PRECOUNT_BUDGET_S", 0.3)
+    with pool.running(), pool.index("download"):           # the only index stays busy
+        t0 = time.monotonic()
+        est = estimate(client, {**TP53, "transcript": "all"}).json()
+        took = time.monotonic() - t0
+    assert est["n_sequences"] is None and "stopped after 0.3 s" in est["note"]
+    assert 0.25 <= took < 5

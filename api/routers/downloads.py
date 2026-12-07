@@ -24,7 +24,7 @@ from helpers.cursor import QueryError
 from helpers.errors import error_detail, http_for_query_error
 from helpers.ncbi_eutils import NcbiError, get_ncbi_client, key_id
 from services import seq_keys
-from services.seq_export import PlanCount, count_plan, count_sequences, plan_resolver, run_export
+from services.seq_export import PlanCount, count_plan, plan_resolver, run_export
 from services.seq_request import SeqRequest, parse_request
 from services.seq_resolve import SeqError
 from services.seq_results import (
@@ -192,7 +192,8 @@ def _count_plan(src: Source, req: SeqRequest, counted) -> "PlanCount | None":
         return None
     try:
         with plan_slot():
-            return count_plan(req, src.items(), int(settings.SEQUENCES_MAX_SEQUENCES))
+            return count_plan(req, src.items(), int(settings.SEQUENCES_MAX_SEQUENCES),
+                              budget_s=float(settings.SEQUENCES_PRECOUNT_BUDGET_S))
     except HTTPException as exc:
         if exc.status_code == 503:        # readers busy: the estimate still has the gene count
             return None
@@ -355,13 +356,18 @@ def create_download(body: DownloadBody, request: Request,
                 "n_genes_at_least": counted.n_genes, "complete": counted.complete,
                 # What the FASTA would hold, from the GFFs: sequences given by the transcript choice
                 # and the genes skipped (for example no CDS). Null when it was not counted (more
-                # genes than SEQUENCES_PRECOUNT_MAX_GENES, or the GFF readers are busy).
+                # genes than SEQUENCES_PRECOUNT_MAX_GENES, the GFF readers are busy, or the count
+                # ran out of time: see "note").
                 "n_sequences": plan.n_sequences if plan and plan.complete else None,
                 "n_sequences_at_least": plan.n_sequences if plan else None,
                 "n_skipped": plan.n_skipped if plan and plan.complete else None,
                 "skip_reasons": plan.reasons if plan and plan.complete else None,
                 "est_bp_upper_bound": counted.bp_upper_bound, "max_genes": req.max_genes,
-                "over_limit": (not counted.complete) or bool(plan and not plan.complete),
+                "over_limit": (not counted.complete) or bool(plan and not plan.complete
+                                                              and not plan.timed_out),
+                "note": (f"the sequence count stopped after "
+                         f"{settings.SEQUENCES_PRECOUNT_BUDGET_S:g} s; a download is still queued "
+                         "and counts as it runs" if plan and plan.timed_out else None),
                 "max_sequences": int(settings.SEQUENCES_MAX_SEQUENCES),
                 "cached": bool(status and status["state"] == "done" and _stored_file(rid)),
                 "terms": src.terms(),
@@ -387,7 +393,14 @@ def create_download(body: DownloadBody, request: Request,
             # refuse before queueing.
             limit = int(settings.SEQUENCES_MAX_SEQUENCES)
             with plan_slot():
-                n_seq = count_sequences(req, src.items(), limit)
+                plan = count_plan(req, src.items(), limit,
+                                  budget_s=float(settings.SEQUENCES_PRECOUNT_BUDGET_S))
+            n_seq = plan.n_sequences
+            if plan.timed_out:
+                # Too slow to count inside the request: queue it; the runner refuses it if it
+                # goes over the limit.
+                logger.info("download %s: sequence count out of time after %d sequences; queued "
+                         "uncounted", rid, n_seq)
             if n_seq > limit:
                 raise HTTPException(status_code=413, detail=error_detail(
                     "too_many_sequences", f"the request gives more than {limit} sequences; narrow it "

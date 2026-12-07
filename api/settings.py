@@ -107,6 +107,10 @@ class Settings:
     # queueing (local GFF reads, inside the HTTP request). Above this many genes it is skipped, so the
     # request stays short; the runner still refuses a job that goes over SEQUENCES_MAX_SEQUENCES.
     SEQUENCES_PRECOUNT_MAX_GENES: int = _env_int("SEQUENCES_PRECOUNT_MAX_GENES", 1000)
+    # ... and for at most this many seconds (nginx gives /downloads 60 s): past it POST /downloads
+    # queues the download anyway (the runner refuses it if it goes over SEQUENCES_MAX_SEQUENCES)
+    # and a dry run answers n_sequences null with a note.
+    SEQUENCES_PRECOUNT_BUDGET_S: float = _env_float("SEQUENCES_PRECOUNT_BUDGET_S", 40.0)
     SEQUENCES_PLAN_MAX_GENES: int = _env_int("SEQUENCES_PLAN_MAX_GENES", 200)
     # Concurrent GFF-reading requests (/transcripts, the sequence count of POST /downloads) per
     # worker. Their open indexes come from the RESOLVE_WORKERS pool below, not on top of it.
