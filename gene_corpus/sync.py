@@ -67,6 +67,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from gene_corpus.scratch import default_scratch, use_scratch_dir
+from gene_corpus.serve_backfill_cli import EXIT_SOME_FAILED
 from gene_corpus.sql.catalogue import (
     DEFAULT_API_BASE,
     CatalogueError,
@@ -306,7 +307,7 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
             code = run("gene_corpus.serve_build", ["sidecars", *w, "--ids", str(ids_file),
                                                    "--workers", str(args.sidecar_workers)])
             report["sidecars"]["exit_code"] = code
-            if code not in (0, 1):        # 1 = some shards failed: they stay out of the index
+            if code not in (0, EXIT_SOME_FAILED):   # some shards failed: they stay out
                 raise SyncError(f"sidecars exited {code}")
 
         # 4. absence

@@ -176,6 +176,54 @@ def test_failed_step_keeps_current_and_removes_the_staged_version(env):
     assert status["outcome"] == "failed" and "loci" in status["error"]
 
 
+def test_a_crashed_sidecars_step_fails_the_sync(env):
+    work, _ = env
+    first, _ = run_sync(env, ["a0", "a1"])
+
+    def crash(module, args):
+        return 1 if args[0] == "sidecars" else Fake(work)(module, args)   # traceback: exit 1
+
+    rep, _ = run_sync(env, ["a0", "a1", "a2"], crash)
+    assert rep["outcome"] == "failed" and rep["failed_step"] == "sidecars"
+    assert current(work) == f"v{first['data_version']}"
+
+
+def test_some_failed_shards_do_not_fail_the_sync(env):
+    from gene_corpus.serve_backfill_cli import EXIT_SOME_FAILED
+    work, _ = env
+
+    def partly(module, args):
+        code = Fake(work)(module, args)
+        return EXIT_SOME_FAILED if args[0] == "sidecars" else code
+
+    rep, _ = run_sync(env, ["a0", "a1"], partly)
+    assert rep["outcome"] == "published" and rep["sidecars"]["exit_code"] == EXIT_SOME_FAILED
+
+
+def test_a_worker_killed_mid_step_is_not_a_partial_success(tmp_path, monkeypatch):
+    from concurrent.futures.process import BrokenProcessPool
+    from gene_corpus import serve_backfill_cli as cli
+    work = tmp_path / "corpus"
+    shard(work / "per_gff", "a0")
+
+    class Dead:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def map(self, *a, **k):
+            raise BrokenProcessPool("a process in the pool was terminated abruptly")
+
+    monkeypatch.setattr(cli, "ProcessPoolExecutor", Dead)
+    assert serve_build_main(["sidecars", "--work-dir", str(work), "--workers", "1"]) == \
+        cli.EXIT_WORKER_DIED
+
+
 def test_harvest_failures_are_retried_next_week_and_do_not_block(env):
     work, _ = env
     rep, fake = run_sync(env, ["a0", "a1", "nofile"])

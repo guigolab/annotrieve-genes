@@ -346,8 +346,8 @@ The service runs `python -m gene_corpus.sync --weekly`. That is a loop that star
 One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`; a second run exits 75):
 
 1. **catalogue**: fetch the annotation report (kept as `serve/sync/report.tsv`) and load it. The report wins for metadata. Added, removed and changed annotations are counted against last week's report.
-2. **harvest**: catalogue annotations from Ensembl, GenBank or RefSeq whose shard file is missing. That covers new ones, ones that come back, and lost shards. A failure is logged, the run continues, and the id is tried again next week.
-3. **sidecars**: only the shards that need one, meaning those harvested in this run, those registered but not indexed (pending or failed, retried), and indexed ones whose sidecar file is missing. Shards never change after harvest, so the others are not re-read. After a manual `harvest --force`, run `sidecars` by hand.
+2. **harvest**: catalogue annotations from Ensembl, GenBank or RefSeq whose shard file is missing. That covers new ones, ones that come back, and lost shards. A failure, or an id missing from the report the harvest downloads, is logged, the run continues, and the id is tried again next week.
+3. **sidecars**: only the shards that need one, meaning those harvested in this run, those registered but not indexed (pending or failed, retried), and indexed ones whose sidecar file is missing or whose manifest row lacks its counts. Shards never change after harvest, so the others are not re-read. `sidecars` exits 3 when some shards failed (they stay out of the index and are listed); any other non-zero code (a crash, a worker killed for lack of memory, exit 4) fails the sync. After a manual `harvest --force`, run `sidecars` by hand.
 4. **absence**: per annotation, count the syncs in a row that did not find it in the catalogue.
 5. **predict**: compute the `data_version` of the inputs. If it equals the published one, the outcome is `unchanged` and nothing is built.
 6. **stage**: `build --no-publish`, `loci` and `loci-ref` into `serve/v<data_version>/`.

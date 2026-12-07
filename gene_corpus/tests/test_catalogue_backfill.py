@@ -127,7 +127,7 @@ def make_corpus(tmp_path: Path, n: int = 6) -> Path:
 
 def test_sidecars_command_parallel_and_resumable(tmp_path, capsys):
     work = make_corpus(tmp_path)
-    assert serve_build_main(["sidecars", "--work-dir", str(work), "--workers", "2"]) == 1  # Mystery fails
+    assert serve_build_main(["sidecars", "--work-dir", str(work), "--workers", "2"]) == 3  # Mystery fails
     out = capsys.readouterr().out
     assert "FAILED ann05" in out and "Mystery" in out
 

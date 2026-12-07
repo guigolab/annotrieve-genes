@@ -22,6 +22,7 @@ import sys
 import time
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 from gene_corpus.sql.catalogue import (
@@ -195,6 +196,13 @@ def _init_worker(max_mib: int) -> None:
             pass
 
 
+# ``sidecars`` exit codes. "Some shards failed" has a code of its own: those shards stay out of
+# the index and are reported, while any other non-zero code (a crash, a worker killed for lack of
+# memory) means the step did not finish and the caller must not build on it.
+EXIT_SOME_FAILED = 3
+EXIT_WORKER_DIED = 4
+
+
 def _work(task: tuple[str, str, bool]) -> dict:
     import resource
 
@@ -256,6 +264,10 @@ def _cmd_sidecars(args) -> int:
     except KeyboardInterrupt:
         interrupted = True
         _log("interrupted: saving progress (a re-run continues where this stopped)")
+    except BrokenProcessPool as exc:
+        conn.commit()                   # keep what finished; a re-run continues from there
+        _log(f"a worker died ({exc}); most likely out of memory: the step did not finish")
+        return EXIT_WORKER_DIED
     conn.commit()
 
     if not interrupted and conn.execute("SELECT COUNT(*) FROM catalogue").fetchone()[0]:
@@ -271,7 +283,7 @@ def _cmd_sidecars(args) -> int:
         print(f"  FAILED {d}: {err}")
     if len(failures) > 20:
         print(f"  ... and {len(failures) - 20} more (see `status`)")
-    return 130 if interrupted else (1 if failures else 0)
+    return 130 if interrupted else (EXIT_SOME_FAILED if failures else 0)
 
 
 def _version_dir(args, out_dir: Path) -> Path | None:
