@@ -225,3 +225,53 @@ def test_fetch_yields_every_line_of_a_whole_stream(tmp_path):
         mp.undo()
         srv.server_close()
     assert lines == body.decode().split("\n")
+
+
+def _raw_server(response: bytes) -> str:
+    import socket
+    import threading
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+
+    def serve():
+        c, _ = srv.accept()
+        c.recv(65536)
+        c.sendall(response)
+        c.close()
+        srv.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return f"http://127.0.0.1:{srv.getsockname()[1]}/annotations/report"
+
+
+def _halves():
+    body = (HEADER + "\n" + "".join(row(f"a{i}") + "\n" for i in range(50))).encode()
+    half = body[: body.index(b"\n", len(body) // 2) + 1]          # broke off at a row boundary
+    return body, half
+
+
+def test_a_sized_response_that_ends_early_is_a_fetch_error():
+    import pytest
+    from gene_corpus.sql.catalogue import CatalogueError, fetch_report_lines
+    body, half = _halves()
+    url = _raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + half)
+    with pytest.raises(CatalogueError, match="bytes short"):
+        list(fetch_report_lines(url, timeout=5))
+
+
+def test_a_whole_sized_response_is_read():
+    from gene_corpus.sql.catalogue import fetch_report_lines
+    body, _ = _halves()
+    url = _raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    assert len(list(fetch_report_lines(url, timeout=5))) == 51
+
+
+def test_a_response_whose_end_cannot_be_checked_is_refused():
+    import pytest
+    from gene_corpus.sql.catalogue import CatalogueError, fetch_report_lines
+    _, half = _halves()
+    url = _raw_server(b"HTTP/1.0 200 OK\r\n\r\n" + half)          # ends when the socket closes
+    with pytest.raises(CatalogueError, match="neither chunked nor sized"):
+        list(fetch_report_lines(url, timeout=5))

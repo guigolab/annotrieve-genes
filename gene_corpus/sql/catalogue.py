@@ -77,18 +77,26 @@ _READ_BLOCK = 1 << 16
 def fetch_report_lines(url: str, *, timeout: float = 120.0) -> Iterator[str]:
     """Stream the report as decoded lines (no full-body buffering).
 
-    Read in blocks, not line by line: http.client's line reading ends quietly when a chunked
-    stream breaks off (no closing chunk), which would hand over a shorter report as if it were
-    whole; ``read`` raises ``IncompleteRead`` there, and the fetch fails."""
+    A report that broke off must fail the fetch, never pass for a whole, shorter one (the sync
+    mirrors every drop). So: read in blocks, not line by line (http.client's line reading ends
+    quietly when a chunked stream breaks off; ``read`` raises ``IncompleteRead``); with a
+    ``Content-Length``, every byte must arrive (``read`` returns ``b""`` quietly when the
+    connection drops); and a response that is neither chunked nor sized, whose end cannot be
+    told from a dropped connection, is refused. Annotrieve sends it chunked."""
     req = urllib.request.Request(url, headers={"Accept": "text/tab-separated-values",
                                                "User-Agent": "annotrieve-xrefs-catalogue"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if not getattr(resp, "chunked", False) and resp.length is None:
+                raise CatalogueError("the response is neither chunked nor sized: its end cannot "
+                                     "be checked")
             rest = b""
             while block := resp.read(_READ_BLOCK):
                 *lines, rest = (rest + block).split(b"\n")
                 for raw in lines:
                     yield raw.decode("utf-8").rstrip("\r")
+            if resp.length:                    # bytes still owed by Content-Length
+                raise CatalogueError(f"the response ended {resp.length:,} bytes short")
             if rest:
                 yield rest.decode("utf-8").rstrip("\r")
     except Exception as exc:
