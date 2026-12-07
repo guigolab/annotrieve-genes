@@ -807,7 +807,7 @@ def test_status_writers_do_not_share_a_temp_file(seq_client):
     from concurrent.futures import ThreadPoolExecutor
     from services.seq_results import read_status, result_dir, write_status
     rid = "0" * 20
-    write_status(rid, state="done")
+    write_status(rid, create=True, state="done")
     try:
         def hammer(k):
             for i in range(60):
@@ -1020,3 +1020,86 @@ def test_a_stop_signal_starts_stopping_the_downloads_at_once(monkeypatch):
         signal.signal(signal.SIGTERM, old)
         signal.signal(signal.SIGINT, old_int)
         seq_runner._stop.clear()
+
+
+# --- deletes racing the runner ----------------------------------------------------------------------
+
+def test_a_deleted_download_is_never_brought_back_by_a_status_write(seq_client):
+    from services.seq_results import Gone, mark_downloaded, remove, result_dir, write_status
+    client, _ = seq_client
+    rid = _queued(client)
+    remove(rid)
+    with pytest.raises(Gone):
+        write_status(rid, state="running")
+    mark_downloaded(rid)                                     # a late "file received" is a no-op
+    assert not result_dir(rid).exists()
+
+
+def test_a_download_deleted_while_it_runs_leaves_nothing(seq_client, monkeypatch):
+    from services import seq_runner
+    from services.seq_results import remove
+    client, _ = seq_client
+    rid = _queued(client)
+    real = seq_runner.run_export
+
+    def delete_midway(*a, progress, **k):
+        def progress_after_delete(*pa, **pk):
+            remove(rid)                                       # DELETE won the race
+            return progress(*pa, **pk)
+        return real(*a, progress=progress_after_delete, **k)
+
+    monkeypatch.setattr(seq_runner, "run_export", delete_midway)
+    assert seq_runner.run_pending_once() == 1
+    assert not seq_runner.result_dir(rid).exists()
+
+
+def test_a_cancel_that_arrives_as_the_run_ends_still_removes_it(seq_client, monkeypatch):
+    from services import seq_runner
+    from services.seq_results import read_status
+    client, _ = seq_client
+    rid = _queued(client)
+    real = seq_runner.run_export
+
+    def finish_then_cancel(*a, **k):
+        result = real(*a, **k)
+        (seq_runner.result_dir(rid) / "cancel").touch()       # DELETE saw it running: 204
+        return result
+
+    monkeypatch.setattr(seq_runner, "run_export", finish_then_cancel)
+    seq_runner.run_pending_once()
+    assert read_status(rid) is None and not seq_runner.result_dir(rid).exists()
+    assert client.get(f"/downloads/{rid}/fasta").status_code == 404
+
+
+def test_delete_and_claim_are_decided_one_at_a_time(seq_client, monkeypatch):
+    import threading
+    from services import seq_runner
+    from services.seq_results import read_status
+    client, _ = seq_client
+    rid = _queued(client)
+    in_claim, go = threading.Event(), threading.Event()
+    real_read = seq_runner.read_status
+
+    def slow_read(r, **k):                                   # claim reads "queued", then waits
+        st = real_read(r, **k)
+        if threading.current_thread().name == "claimer":
+            in_claim.set()
+            go.wait(5)
+        return st
+
+    monkeypatch.setattr(seq_runner, "read_status", slow_read)
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("c", seq_runner.claim(rid)), name="claimer")
+    t.start()
+    assert in_claim.wait(5)
+    deleted = {}
+    d = threading.Thread(target=lambda: deleted.setdefault("r", client.delete(f"/downloads/{rid}")))
+    d.start()
+    d.join(0.5)
+    assert d.is_alive()                                      # DELETE waits for the claim to end
+    go.set()
+    t.join(5)
+    d.join(5)
+    assert out["c"] is not None and deleted["r"].status_code == 204
+    st = read_status(rid, _raw=True)
+    assert st["state"] == "running" and (seq_runner.result_dir(rid) / "cancel").exists()

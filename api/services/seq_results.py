@@ -63,10 +63,22 @@ def _write_atomic(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def write_status(result_id: str, **fields) -> dict:
+class Gone(Exception):
+    """The download was deleted (its folder or status is gone): nothing more is written for it."""
+
+
+def write_status(result_id: str, *, create: bool = False, **fields) -> dict:
+    """Merge ``fields`` into the status. Only ``create`` (a new download) may start a status: a
+    download deleted meanwhile raises :class:`Gone` instead of coming back as a status-only
+    folder that nothing owns or expires."""
     d = result_dir(result_id)
-    d.mkdir(parents=True, exist_ok=True)
-    cur = read_status(result_id, _raw=True) or {}
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
+    cur = read_status(result_id, _raw=True)
+    if cur is None:
+        if not create:
+            raise Gone(result_id)
+        cur = {}
     cur.update(fields)
     cur["updated"] = time.time()
     _write_atomic(d / "status.json", json.dumps(cur))
@@ -103,8 +115,10 @@ def remove(result_id: str) -> None:
 
 def mark_downloaded(result_id: str) -> None:
     """Called once a client has received the whole file: starts the short keep-time."""
-    if read_status(result_id, _raw=True) is not None:
+    try:
         write_status(result_id, downloaded_at=time.time())
+    except Gone:
+        pass                                 # deleted or expired meanwhile: nothing to keep
 
 
 # --- daily quota (rolling 24 h per client; one small file per owner) --------------------------------
@@ -306,7 +320,7 @@ def enqueue(result_id: str, body: dict, *, owner: str, total: int, data_version:
         seq_keys.store(result_id, api_key)
     else:
         seq_keys.drop(result_id)
-    return write_status(result_id, state="queued", seq=time.time_ns(), created=time.time(),
+    return write_status(result_id, create=True, state="queued", seq=time.time_ns(), created=time.time(),
                         owner=owner, done=0, total=total, data_version=data_version, error=None,
                         downloaded_at=None, attempts=0,
                         lane=USER_KEY if api_key else SERVER,

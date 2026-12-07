@@ -611,9 +611,15 @@ def delete_download(download_id: str, request: Request):
     if st.get("owner") != owner_key(client_ip(request)):
         raise HTTPException(status_code=403, detail=error_detail(
             "not_your_download", "only the client that asked for this download can delete it"))
-    if st.get("state") == "running":
-        (result_dir(download_id) / "cancel").touch()
-    else:
-        remove(download_id)
+    # Decided under the admission lock, where the runner also claims a queued download and
+    # records a finished one: what is removed is never just being started, and a running one
+    # that finishes now still sees the cancel. 204 always means the download is gone or going.
+    with admission_lock():
+        st = read_status(download_id, _raw=True)
+        if st is not None:
+            if st.get("state") == "running":
+                (result_dir(download_id) / "cancel").touch()
+            else:
+                remove(download_id)
     from fastapi import Response
     return Response(status_code=204)

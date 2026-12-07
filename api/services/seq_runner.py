@@ -41,6 +41,7 @@ from services.seq_request import parse_request
 from services.seq_resolve import SeqError
 from services.seq_results import (
     SERVER,
+    Gone,
     USER_KEY,
     admission_lock,
     fasta_path,
@@ -175,9 +176,15 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
             if client is not get_ncbi_client():
                 client.close()
         size = _gzip_fasta(d)
-        write_status(rid, state="done", n_sequences=result.n_sequences, n_genes=result.n_genes,
-                     n_skipped=result.n_skipped, reasons=result.reasons, size_bytes=size,
-                     data_version=data_version, done=result.n_genes, error=None)
+        # Under the admission lock, like DELETE: a cancel asked for until now wins, and a DELETE
+        # after this sees the download done and removes its file.
+        with admission_lock():
+            if (d / "cancel").exists():
+                raise Cancelled()
+            write_status(rid, state="done", n_sequences=result.n_sequences,
+                         n_genes=result.n_genes, n_skipped=result.n_skipped,
+                         reasons=result.reasons, size_bytes=size, data_version=data_version,
+                         done=result.n_genes, error=None)
         logger.info("download %s owner=%s lane=%s genes=%d seqs=%d skipped=%d bytes=%d wall_s=%.1f "
                     "waited_s=%.0f", rid, owner, lane_of(first), result.n_genes, result.n_sequences,
                     result.n_skipped, size, time.monotonic() - t0, waited)
@@ -185,6 +192,10 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
         charge = False
         shutil.rmtree(d, ignore_errors=True)
         logger.info("download %s cancelled", rid)
+    except Gone:
+        charge = False
+        shutil.rmtree(d, ignore_errors=True)       # output the run wrote after the delete
+        logger.info("download %s deleted while it ran", rid)
     except Interrupted:
         charge, keep_key = False, True
         # Not the download's fault: give the attempt back and keep its place in the queue.
@@ -303,6 +314,8 @@ def _run_one(rid: str, first: dict, stoppable: bool, finished: threading.Event) 
         _active.add(rid)
     try:
         run_download(rid, interruptible=stoppable, claimed=first)
+    except Gone:                                            # deleted: nothing left to record
+        shutil.rmtree(result_dir(rid), ignore_errors=True)
     except Exception:                                       # noqa: BLE001
         logger.exception("download %s: cannot record its outcome", rid)
         _strike(rid)

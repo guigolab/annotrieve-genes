@@ -112,7 +112,7 @@ def _queue(tmp_path, monkeypatch, jobs, window=3600):
     monkeypatch.setattr(settings_mod.settings, "SEQUENCES_RESULTS_DIR", str(tmp_path))
     monkeypatch.setattr(settings_mod.settings, "DOWNLOADS_FAIR_WINDOW_S", window)
     for rid, owner, seq in jobs:
-        sr.write_status(rid, state="queued", owner=owner, seq=seq)
+        sr.write_status(rid, create=True, state="queued", owner=owner, seq=seq)
     return sr
 
 
