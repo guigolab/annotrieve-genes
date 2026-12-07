@@ -22,7 +22,7 @@ from urllib.parse import quote
 from helpers.cursor import QueryError
 from helpers.names import parse_exact_name, parse_name_list, parse_taxid_list
 from helpers.pagination import MAX_NAMES_GET
-from helpers.postings import iter_bits, to_bitset
+from helpers.postings import iter_bits, ords_to_bitset, to_bitset
 from helpers.presence import scope_mask
 from helpers.source_codes import SOURCES_LEGEND
 from services.terms import parse_terms, resolve_terms
@@ -96,17 +96,15 @@ def build_query(pres: sqlite3.Connection, all_mask: int, data_version: str, name
 
     mask = scope_mask(pres, all_mask, include, exclude)
     if ann_ids:
-        allowed = 0
-        for chunk in _chunks(ann_ids):
-            ph = ",".join("?" for _ in chunk)
-            for (o,) in pres.execute(f"SELECT ord FROM annotation WHERE annotation_id IN ({ph})", chunk):
-                allowed |= 1 << int(o)
+        allowed = ords_to_bitset(
+            int(o) for chunk in _chunks(ann_ids)
+            for (o,) in pres.execute("SELECT ord FROM annotation WHERE annotation_id IN "
+                                     f"({','.join('?' for _ in chunk)})", chunk))
         mask &= allowed
     if source_codes:
         ph = ",".join("?" for _ in source_codes)
-        keep = 0
-        for (o,) in pres.execute(f"SELECT ord FROM annotation WHERE source IN ({ph})", source_codes):
-            keep |= 1 << int(o)
+        keep = ords_to_bitset(int(o) for (o,) in pres.execute(
+            f"SELECT ord FROM annotation WHERE source IN ({ph})", source_codes))
         mask &= keep
     key = hashlib.sha1(json.dumps(
         [[[t["kind"], t["name"], t["names"]] for t in resolved], include, exclude, ann_ids,
@@ -147,9 +145,7 @@ def estimate(pres: sqlite3.Connection, loci: sqlite3.Connection, q: LociQuery) -
             if q.mode != "off":
                 m |= to_bitset(r["alias"])
             mask |= m
-    scope = 0
-    for o in q.scope:
-        scope |= 1 << o
+    scope = ords_to_bitset(q.scope)
     bound = 0
     for chunk in _chunks(ids):
         ph = ",".join("?" for _ in chunk)

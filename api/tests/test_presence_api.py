@@ -415,3 +415,24 @@ def test_prefixes_expand_to_at_most_500_names_in_total(tmp_path, monkeypatch) ->
             assert both.json()["detail"]["code"] == "prefix_too_broad"
     finally:
         presence_mod.close_presence()
+
+
+def test_bitsets_from_ordinals_and_varint_postings_match_the_plain_build():
+    import random
+
+    from gene_corpus.sql.postings import encode_postings
+    from helpers.postings import ords_to_bitset, to_bitset
+
+    def plain(ords):
+        m = 0
+        for o in ords:
+            m |= 1 << o
+        return m
+
+    rnd = random.Random(11)
+    for _ in range(300):
+        top = rnd.randint(0, 20_000)
+        ords = sorted(rnd.sample(range(top + 1), rnd.randint(1, min(top + 1, 400))))
+        assert to_bitset(encode_postings(ords, top)) == plain(ords)
+        assert ords_to_bitset(reversed(ords)) == plain(ords)      # any order
+    assert ords_to_bitset([]) == 0 and ords_to_bitset([0]) == 1 and ords_to_bitset([7, 8]) == 384

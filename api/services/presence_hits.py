@@ -14,7 +14,7 @@ from helpers.names import (
 )
 from helpers.name_category import classify_name
 from helpers.pagination import MAX_NAMES_GET, MAX_PREFIX_EXPAND
-from helpers.postings import iter_bits, to_bitset
+from helpers.postings import iter_bits, ords_to_bitset, to_bitset
 from helpers.presence import _shared, scope_mask
 from helpers.source_codes import SOURCE_NAME_TO_CODE, SOURCES_LEGEND
 from services.terms import parse_terms, resolve_terms, term_echo
@@ -476,10 +476,8 @@ def list_names_by_prefix_presence(
     scope = scope_mask(conn, reader.all_mask, include, exclude)
     if source_codes:
         ph = ",".join("?" for _ in source_codes)
-        smask = 0
-        for (o,) in conn.execute(f"SELECT ord FROM annotation WHERE source IN ({ph})", source_codes):
-            smask |= 1 << int(o)
-        scope &= smask
+        scope &= ords_to_bitset(int(o) for (o,) in conn.execute(
+            f"SELECT ord FROM annotation WHERE source IN ({ph})", source_codes))
     if include or exclude or source_codes:
         by_id = {int(r["name_id"]): r["name"] for r in found}
         for chunk in _chunks(list(by_id)):

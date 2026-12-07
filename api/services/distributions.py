@@ -22,7 +22,7 @@ from operator import itemgetter
 from helpers.cursor import QueryError
 from helpers.names import parse_taxid_list
 from helpers.pagination import MAX_TAXIDS_FILTER
-from helpers.postings import iter_bits
+from helpers.postings import iter_bits, ords_to_bitset
 from helpers.presence import scope_mask
 from services.presence_loci import LociQuery
 
@@ -137,9 +137,7 @@ def column_masks(pres: sqlite3.Connection, all_mask: int, columns: list[dict],
     One int per column (~2 KB for 18,000 annotations) instead of a set of ints (~1 MB)."""
     in_scope = all_mask
     if len(scope) < all_mask.bit_count():
-        in_scope = 0
-        for o in scope:
-            in_scope |= 1 << o
+        in_scope = ords_to_bitset(scope)
     return [scope_mask(pres, all_mask, col["taxids"], []) & in_scope for col in columns]
 
 

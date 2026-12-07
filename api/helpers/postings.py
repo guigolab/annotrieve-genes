@@ -6,7 +6,7 @@ Tag 0x01: LEB128 deltas of ascending ordinals. Tag 0x02: little-endian bitset.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 TAG_VARINT = 0x01
 TAG_BITSET = 0x02
@@ -36,7 +36,10 @@ def to_bitset(blob: bytes | None) -> int:
         return int.from_bytes(blob[1:], "little")
     if tag != TAG_VARINT:
         raise ValueError(f"unknown posting tag {tag:#x}")
-    mask = 0
+    return ords_to_bitset(_varint_ords(blob))
+
+
+def _varint_ords(blob: bytes) -> Iterator[int]:
     value = shift = prev = 0
     for byte in blob[1:]:
         value |= (byte & 0x7F) << shift
@@ -44,6 +47,17 @@ def to_bitset(blob: bytes | None) -> int:
             shift += 7
         else:
             prev += value
-            mask |= 1 << prev
+            yield prev
             value = shift = 0
-    return mask
+
+
+def ords_to_bitset(ords: Iterable[int]) -> int:
+    """A Python-int bitset of ordinals. Bits go into a bytearray and become an int once:
+    ``mask |= 1 << o`` copies the growing int for every ordinal (quadratic)."""
+    buf = bytearray()
+    for o in ords:
+        i = o >> 3
+        if i >= len(buf):
+            buf.extend(bytes(i + 1 - len(buf)))
+        buf[i] |= 1 << (o & 7)
+    return int.from_bytes(buf, "little")

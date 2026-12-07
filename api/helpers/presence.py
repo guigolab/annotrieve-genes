@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from helpers.errors import http_error
-from helpers.postings import iter_bits  # noqa: F401  (re-export for services)
+from helpers.postings import iter_bits, ords_to_bitset  # noqa: F401  (iter_bits: re-export)
 from settings import presence_dir, presence_ram_dir, settings
 
 PRESENCE_FILE = "presence.sqlite"
@@ -229,9 +229,7 @@ def _open(resolved: Path) -> _Reader:
     conn.execute("PRAGMA temp_store=FILE")
     conn.execute(f"PRAGMA soft_heap_limit={_SOFT_HEAP_LIMIT}")
     conn.execute("PRAGMA query_only=ON")
-    mask = 0
-    for (o,) in conn.execute("SELECT ord FROM annotation"):
-        mask |= 1 << int(o)
+    mask = ords_to_bitset(int(o) for (o,) in conn.execute("SELECT ord FROM annotation"))
     meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
     global _LAST_VERSION
     _LAST_VERSION = str(meta.get("data_version", ""))
@@ -263,14 +261,11 @@ def scope_mask(conn: sqlite3.Connection, all_mask: int,
                include: Sequence[int], exclude: Sequence[int]) -> int:
     """Bitset of annotations in the taxon scope (lineage OR for include, minus exclude)."""
     def union(taxids: Sequence[int]) -> int:
-        mask = 0
         if not taxids:
-            return mask
+            return 0
         ph = ",".join("?" for _ in taxids)
-        for (o,) in conn.execute(f"SELECT DISTINCT ord FROM lineage WHERE taxid IN ({ph})",
-                                 list(taxids)):
-            mask |= 1 << int(o)
-        return mask
+        return ords_to_bitset(int(o) for (o,) in conn.execute(
+            f"SELECT DISTINCT ord FROM lineage WHERE taxid IN ({ph})", list(taxids)))
 
     mask = union(include) if include else all_mask
     if exclude:
