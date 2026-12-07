@@ -18,6 +18,12 @@ sys.modules["free_disk"] = free_disk
 SPEC.loader.exec_module(free_disk)
 
 
+@pytest.fixture(autouse=True)
+def _no_sync_running(monkeypatch):
+    """--apply asks whether a sync runs (docker exec): no sync, unless a test says otherwise."""
+    monkeypatch.setattr(free_disk, "sync_running", lambda *a: None)
+
+
 def _file(path: Path, n: int = 100, age_s: float = 0) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"x" * n)
@@ -134,3 +140,69 @@ def test_nfs_silly_rename_files_are_skipped(tree):
 
 def test_missing_work_dir_is_an_error(tmp_path):
     assert free_disk.main(["--work-dir", str(tmp_path / "nope")]) == 2
+
+
+def test_old_build_scratch_is_removed_and_fresh_scratch_kept(tree):
+    work, _ = tree
+    old = _file(work / "serve" / "tmp" / "run-old.gz", 100)
+    _age(old, 2 * 3600)
+    fresh = _file(work / "serve" / "tmp" / "run-new.gz", 100)
+    _file(work / "serve" / "tmp" / ".nfs000123", 10)
+    _age(work / "serve" / "tmp" / ".nfs000123", 2 * 3600)
+    free_disk.main(["--work-dir", str(work), "--apply"])
+    assert not old.exists() and fresh.exists() and (work / "serve" / "tmp" / ".nfs000123").exists()
+
+
+def _real_sync_running(monkeypatch):
+    monkeypatch.setattr(free_disk, "sync_running", REAL_SYNC_RUNNING)
+
+
+REAL_SYNC_RUNNING = free_disk.sync_running
+
+
+def test_apply_refuses_while_a_sync_holds_the_lock(tree, tmp_path, monkeypatch, capsys):
+    import fcntl
+    _real_sync_running(monkeypatch)
+    work, _ = tree
+    lock = tmp_path / "sync.lock"
+    with open(lock, "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        code = free_disk.main(["--work-dir", str(work), "--apply", "--lock-file", str(lock)])
+        assert free_disk.main(["--work-dir", str(work), "--lock-file", str(lock)]) == 0  # dry run
+    assert code == 75
+    assert "a sync is running" in capsys.readouterr().err
+    assert (work / "serve" / "v1").exists() and (work / "serve" / ".presence.building.sqlite").exists()
+
+
+def test_apply_with_wait_runs_once_the_sync_is_done(tree, tmp_path, monkeypatch):
+    import fcntl
+    _real_sync_running(monkeypatch)
+    work, _ = tree
+    lock = tmp_path / "sync.lock"
+    fh = open(lock, "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    waits = []
+
+    def sync_ends(_s):
+        waits.append(1)
+        fh.close()                                     # the sync finishes
+
+    monkeypatch.setattr(free_disk.time, "sleep", sync_ends)
+    assert free_disk.main(["--work-dir", str(work), "--apply", "--wait", "--lock-file", str(lock)]) == 0
+    assert waits == [1] and not (work / "serve" / "v1").exists()
+
+
+@pytest.mark.parametrize("rc,running", [(75, True), (0, False), (1, False)])
+def test_without_a_local_lock_the_sync_container_is_asked(tmp_path, monkeypatch, rc, running):
+    import subprocess
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, rc, "", "Error: No such container" if rc == 1 else "")
+
+    monkeypatch.setattr(free_disk.subprocess, "run", fake_run)
+    why = REAL_SYNC_RUNNING(tmp_path / "absent.lock", "annotrieve-xrefs-sync")
+    assert (why is not None) == running
+    assert seen == [["docker", "exec", "annotrieve-xrefs-sync", "python", "-m", "gene_corpus.lock",
+                     "--check"]]

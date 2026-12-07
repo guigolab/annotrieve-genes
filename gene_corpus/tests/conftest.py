@@ -8,6 +8,11 @@ import tempfile
 
 import pytest
 
+# The manual build commands take the sync's lock (gene_corpus.lock): a private file per test run,
+# never the machine's real /tmp/annotrieve-xrefs-sync.lock.
+os.environ.setdefault("ANNOTRIEVE_XREFS_LOCK_FILE",
+                      os.path.join(tempfile.mkdtemp(prefix="xrefs-lock-"), "sync.lock"))
+
 
 @pytest.fixture(autouse=True)
 def _restore_scratch_settings():

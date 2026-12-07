@@ -1,11 +1,18 @@
 """Fixtures: locked serve schema + one per-GFF shard."""
 from __future__ import annotations
 
+import os
 import sqlite3
+import tempfile
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
+# The manual build commands take the sync's lock (gene_corpus.lock): a private file per test run,
+# never the machine's real /tmp/annotrieve-xrefs-sync.lock.
+os.environ.setdefault("ANNOTRIEVE_XREFS_LOCK_FILE",
+                      os.path.join(tempfile.mkdtemp(prefix="xrefs-lock-"), "sync.lock"))
 
 # Ensure api/ is on sys.path when pytest is run from the repo root.
 import sys

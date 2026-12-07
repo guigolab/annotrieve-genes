@@ -53,7 +53,6 @@ outcome, shown by the API's ``/health``). One run at a time: an exclusive lock o
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import re
@@ -70,6 +69,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from gene_corpus.lock import DEFAULT_LOCK_FILE, EXIT_BUSY, Busy, work_lock
 from gene_corpus.scratch import default_scratch, use_scratch_dir
 from gene_corpus.serve_backfill_cli import EXIT_SOME_FAILED
 from gene_corpus.sql.catalogue import (
@@ -174,7 +174,7 @@ def run_module(module: str, args: list[str]) -> int:
 def clear_scratch(path: Path) -> list[str]:
     """Empty the scratch directory: what is there was left by a step that was stopped or killed.
 
-    Call it holding the sync lock (manual build commands take the same lock)."""
+    Call it holding the sync lock (manual build commands take the same lock, ``lock.py``)."""
     gone = []
     for p in path.iterdir():
         if p.is_dir() and not p.is_symlink():
@@ -647,7 +647,10 @@ def weekly_loop(args, argv: list[str], *, clock: Callable[[], float] = time.time
         def launch(a: list[str]) -> subprocess.Popen:
             env = dict(os.environ)
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
-            return subprocess.Popen([sys.executable, "-m", "gene_corpus.sync", *a], cwd=REPO_ROOT, env=env)
+            # --wait: a manual command holding the lock delays the run (exiting 75 would leave no
+            # report, and the loop would start it again at once, over and over).
+            return subprocess.Popen([sys.executable, "-m", "gene_corpus.sync", "--wait", *a],
+                                    cwd=REPO_ROOT, env=env)
 
     last = _last_status(out_dir)
     _log(f"weekly: {args.weekday} {args.at} {args.timezone}; last sync "
@@ -697,8 +700,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="harvest locus window (lower = less memory; default 200000)")
     ap.add_argument("--sidecar-workers", type=int, default=2)
     ap.add_argument("--keep-reports", type=int, default=26, help="sync reports kept (default 26)")
-    ap.add_argument("--lock-file", type=Path, default=Path("/tmp/annotrieve-xrefs-sync.lock"),
-                    help="one run at a time (local disk; default /tmp/annotrieve-xrefs-sync.lock)")
+    ap.add_argument("--lock-file", type=Path, default=DEFAULT_LOCK_FILE,
+                    help=f"one run at a time, shared with the manual build commands (local disk; "
+                         f"default {DEFAULT_LOCK_FILE})")
+    ap.add_argument("--wait", action="store_true",
+                    help="wait while the lock is held instead of exiting 75 (the weekly service "
+                         "waits for a manual command to finish)")
     ap.add_argument("--weekly", action="store_true",
                     help="keep running and start one sync per week (the compose service)")
     ap.add_argument("--weekday", choices=WEEKDAYS, default="mon", help="with --weekly (default mon)")
@@ -723,15 +730,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"bad --at {args.at!r} or --timezone {args.timezone!r}", file=sys.stderr)
             return 2
         return weekly_loop(args, argv)
-    args.lock_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(args.lock_file, "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"another sync holds {args.lock_file}", file=sys.stderr)
-            return 75
-        signal.signal(signal.SIGTERM, _on_signal)
-        report = sync(args)
+    try:
+        with work_lock(args.lock_file, wait=args.wait):
+            signal.signal(signal.SIGTERM, _on_signal)
+            report = sync(args)
+    except Busy:
+        print(f"another sync or a manual build command holds {args.lock_file}", file=sys.stderr)
+        return EXIT_BUSY
     return 0 if report["outcome"] in ("published", "unchanged") else 1
 
 

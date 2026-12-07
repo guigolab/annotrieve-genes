@@ -49,6 +49,9 @@ def _log(msg: str) -> None:
 
 
 def _common(p: argparse.ArgumentParser) -> None:
+    from gene_corpus.lock import add_lock_args
+
+    add_lock_args(p)
     p.add_argument("--work-dir", type=Path, required=True, help="corpus root (contains per_gff/)")
     p.add_argument("--per-gff", type=Path, default=None, help="default: <work-dir>/per_gff")
     p.add_argument("--manifest", type=Path, default=None,
@@ -477,13 +480,27 @@ def _cmd_build(args) -> int:
     return 0
 
 
+# The commands that write the work area: one at a time with the sync (``gene_corpus.lock``).
+WRITE_COMMANDS = ("catalogue", "sidecars", "build", "loci", "loci-ref", "publish")
+
+
 def main(argv: list[str] | None = None) -> int:
+    from gene_corpus.lock import EXIT_BUSY, Busy, work_lock
     from gene_corpus.scratch import default_scratch, use_scratch_dir
 
     args = build_parser().parse_args(argv)
-    # Every temporary file (SQLite sorts and temp tables, Python tempfile) on the NFS work area.
-    use_scratch_dir(getattr(args, "tmp_dir", None) or default_scratch(args.work_dir))
-    return {"catalogue": _cmd_catalogue, "sidecars": _cmd_sidecars, "status": _cmd_status,
-            "build": _cmd_build, "missing": _cmd_missing,
-            "loci": _cmd_loci, "loci-ref": _cmd_loci_ref, "publish": _cmd_publish}[
-        args.command](args)
+    cmd = {"catalogue": _cmd_catalogue, "sidecars": _cmd_sidecars, "status": _cmd_status,
+           "build": _cmd_build, "missing": _cmd_missing,
+           "loci": _cmd_loci, "loci-ref": _cmd_loci_ref, "publish": _cmd_publish}[args.command]
+    if args.command not in WRITE_COMMANDS:
+        use_scratch_dir(getattr(args, "tmp_dir", None) or default_scratch(args.work_dir))
+        return cmd(args)
+    try:
+        with work_lock(args.lock_file, wait=args.wait):
+            # Every temporary file (SQLite sorts and temp tables, Python tempfile) on the NFS
+            # work area (the sync empties it at start: set up under the lock).
+            use_scratch_dir(getattr(args, "tmp_dir", None) or default_scratch(args.work_dir))
+            return cmd(args)
+    except Busy as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_BUSY

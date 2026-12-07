@@ -11,6 +11,7 @@ What it looks at (each line of the report is one item with its size):
               or wait for a restart first if it still has an old version open (it reopens on its own
               when ``current`` changes, so a version older than two builds is safe).
   partial     serve/partial-*/ trial builds, and half-written build files (.*.building*, *.part, *.tmp).
+  scratch     serve/tmp/ entries older than 1 hour: sort runs and temp files a stopped build left.
   downloads   download folders under --results-dir that the API itself would purge: finished and
               older than 2 hours, failed and older than 1 hour, or without a status file and older
               than 1 hour. Running or queued ones are never touched.
@@ -22,11 +23,17 @@ What it looks at (each line of the report is one item with its size):
   docker      dangling Docker images and build cache. Only with --docker (and --apply).
 
 Nothing is followed through symlinks and nothing outside --work-dir and --results-dir is touched.
+
+--apply refuses (exit 75) while the weekly sync runs, since it would delete what the sync is
+writing; --wait waits for the sync to finish instead. The lock is the sync container's
+(``docker exec annotrieve-xrefs-sync python -m gene_corpus.lock --check``), or --lock-file when
+that file exists here (run inside the container).
 Memory use is constant: directories are walked one at a time.
 """
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -38,6 +45,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 HOUR = 3600.0
+EXIT_BUSY = 75
+SYNC_CONTAINER = "annotrieve-xrefs-sync"
+LOCK_FILE = Path("/tmp/annotrieve-xrefs-sync.lock")
 
 
 @dataclass
@@ -153,6 +163,41 @@ def find_downloads(results: Path, now: float, keep_done_s: float, keep_failed_s:
     return items
 
 
+def find_scratch(work: Path, now: float) -> list[Item]:
+    scratch = work / "serve" / "tmp"
+    if not scratch.is_dir() or scratch.is_symlink():
+        return []
+    return [Item("scratch", p, size_of(p), "build scratch left by a stopped step")
+            for p in sorted(scratch.iterdir())
+            if not p.name.startswith(".nfs") and _age_s(p, now) > HOUR]
+
+
+def sync_running(lock_file: Path, container: str) -> str | None:
+    """Why a sync is known to run now, or None. Asks the lock file when it exists on this
+    machine, else the sync container (not running, or no docker here: no sync)."""
+    if lock_file.exists():
+        with open(lock_file, "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return f"a sync is running (lock {lock_file})"
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        return None
+    try:
+        r = subprocess.run(["docker", "exec", container, "python", "-m", "gene_corpus.lock",
+                            "--check"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"note: cannot ask {container} whether a sync runs ({exc}); going on",
+              file=sys.stderr)
+        return None
+    if r.returncode == EXIT_BUSY:
+        return f"a sync is running in {container} (lock {LOCK_FILE} there)"
+    if r.returncode != 0:
+        print(f"note: {container} did not answer ({(r.stderr or r.stdout).strip()[:200]}); "
+              "taken as no sync running", file=sys.stderr)
+    return None
+
+
 def find_shard_temp(work: Path) -> list[Item]:
     root = work / "per_gff"
     if not root.is_dir():
@@ -234,6 +279,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="also remove shards of annotations that are not in the manifest")
     ap.add_argument("--docker", action="store_true", help="also prune dangling Docker images and build cache")
     ap.add_argument("--apply", action="store_true", help="delete (default: only list)")
+    ap.add_argument("--wait", action="store_true",
+                    help="with --apply: wait while a sync runs instead of exiting 75")
+    ap.add_argument("--lock-file", type=Path, default=LOCK_FILE,
+                    help=f"the sync's lock when it is on this machine (default {LOCK_FILE})")
+    ap.add_argument("--sync-container", default=SYNC_CONTAINER,
+                    help=f"else, ask this container (default {SYNC_CONTAINER})")
     return ap
 
 
@@ -243,10 +294,18 @@ def main(argv: list[str] | None = None) -> int:
     if not work.is_dir():
         print(f"--work-dir is not a directory: {work}", file=sys.stderr)
         return 2
+    if args.apply:
+        while (why := sync_running(args.lock_file, args.sync_container)) is not None:
+            if not args.wait:
+                print(f"{why}; try again later, or add --wait", file=sys.stderr)
+                return EXIT_BUSY
+            print(f"{why}: waiting for it to finish", file=sys.stderr, flush=True)
+            time.sleep(30)
     now = time.time()
     items: list[Item] = []
     items += find_versions(work, args.keep_versions)
     items += find_partial(work)
+    items += find_scratch(work, now)
     if args.results_dir is not None:
         items += find_downloads(args.results_dir, now, keep_done_s=2 * HOUR, keep_failed_s=HOUR,
                                 stale_run_s=2 * HOUR)

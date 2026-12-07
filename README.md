@@ -327,7 +327,7 @@ Annotrieve's report wins for each annotation's taxid, organism, assembly, releas
 
 To publish only when all three files are ready, stage instead: `build --no-publish` writes `v<data_version>/presence.sqlite` and leaves `current` alone, `loci --version-dir <dir>` builds `loci.sqlite` and `loci_ref.sqlite` into it, and `publish --version-dir <dir>` checks that the three are full builds with one `data_version` before switching `current`.
 
-`serve_build status` shows the manifest counts and `serve_build missing` lists catalogue annotations without a shard. Every command streams its input and keeps memory small (see `CLAUDE.md`); older `v<data_version>` directories stay in place until you remove them (`tools/free_disk.py`).
+`serve_build status` shows the manifest counts and `serve_build missing` lists catalogue annotations without a shard. The commands that write the work area (`serve_build catalogue`, `sidecars`, `build`, `loci`, `loci-ref`, `publish`, and `harvest`) take the sync's lock (`gene_corpus/lock.py`). While a sync runs they exit 75 with "a sync is running (lock …); try again later". Add `--wait` to queue behind it instead. Run them in the sync container (`docker compose exec annotrieve-xrefs-sync …`) so they see its lock. `tools/free_disk.py --apply` refuses the same way, or waits with `--wait`. It runs on the host, so it asks the sync container (`docker exec annotrieve-xrefs-sync python -m gene_corpus.lock --check`). It also removes `serve/tmp` entries older than an hour. Every command streams its input and keeps memory small (see `CLAUDE.md`); older `v<data_version>` directories stay in place until you remove them (`tools/free_disk.py`).
 
 ### Weekly sync with Annotrieve
 
@@ -343,7 +343,7 @@ The stored GFF paths are therefore `/data/annotations/<taxid>/<assembly>/<file>`
 
 The service runs `python -m gene_corpus.sync --weekly`. That is a loop that starts one sync per week as a child process (`--weekday`, `--at` and `--timezone` change the slot). If the container was down at the scheduled time, it runs the missed sync as soon as it starts again. A sync that failed (Annotrieve unreachable, a redeploy, a crashed step) is tried again 6 hours after it ended, at most 3 more times before the next Monday. If no sync has ever run, it waits for the next Monday.
 
-One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`; a second run exits 75):
+One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`; a second run exits 75; the weekly service waits for it instead, `--wait`):
 
 1. **catalogue**: fetch the annotation report (kept as `serve/sync/report.tsv`) and load it. The report wins for metadata. Added, removed and changed annotations are counted against last week's report. A report that lacks more than 10% of last week's annotations (`--max-shrink`) is refused: the sync fails at this step, nothing changes, and `/health` shows it. If the shrink is real, run the sync once by hand with `--allow-shrink`.
 2. **harvest**: catalogue annotations from Ensembl, GenBank or RefSeq whose shard file is missing. That covers new ones, ones that come back, and lost shards. A failure, or an id missing from the report the harvest downloads, is logged, the run continues, and the id is tried again next week.

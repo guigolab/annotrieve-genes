@@ -19,6 +19,7 @@ from multiprocessing.connection import wait
 from pathlib import Path
 
 from gene_corpus.catalog import DEFAULT_API_BASE, AnnotationJob, load_report_rows
+from gene_corpus.lock import add_lock_args
 from gene_corpus.resolve import resolve_jobs
 from gene_corpus.sql.per_gff import shard_sqlite_path, tier_a_counts_n
 from gene_corpus.stream.harvest import harvest_annotation
@@ -222,6 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(f"address-space cap of each GFF's harvest process (default "
               f"{DEFAULT_MAX_MEMORY_MB}; 0 = no cap). A GFF over it fails alone."),
     )
+    add_lock_args(parser)
     parser.add_argument(
         "--force",
         action="store_true",
@@ -231,9 +233,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from gene_corpus.scratch import default_scratch, use_scratch_dir
+    from gene_corpus.lock import EXIT_BUSY, Busy, work_lock
 
     args = build_parser().parse_args(argv)
+    try:
+        with work_lock(args.lock_file, wait=args.wait):        # one writer at a time with the sync
+            return _run(args)
+    except Busy as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_BUSY
+
+
+def _run(args) -> int:
+    from gene_corpus.scratch import default_scratch, use_scratch_dir
+
     # The report download and SQLite's index sorts of big shards: NFS work area, not local disk.
     use_scratch_dir(default_scratch(args.work_dir))
 
