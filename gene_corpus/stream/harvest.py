@@ -165,6 +165,11 @@ def _shard_meta_from_job(job: AnnotationJob) -> dict[str, str]:
     }
 
 
+class _FlushedParent(Exception):
+    """A line names a parent that was already written by a flush inside its seqid: the GFF is
+    not sorted by start (say all gene lines first, then their children)."""
+
+
 def harvest_annotation(
     job: AnnotationJob,
     *,
@@ -176,7 +181,29 @@ def harvest_annotation(
 
     Returns the number of Tier A ``tier_a_counts`` rows. Existing
     ``genes.sqlite`` is left in place until atomic finalize replace.
+
+    Over ``memory_flush_units``, genes that end before the current line are written while
+    their seqid is still being read; in a GFF sorted by start no later line can attach to them.
+    If a later line does name one as its parent (a GFF that is not sorted by start), that
+    shard would lose those lines: the GFF is harvested again without flushing inside a seqid.
     """
+    try:
+        return _harvest(job, per_gff_root=per_gff_root, memory_flush_units=memory_flush_units,
+                        flush_inside_seqid=True)
+    except _FlushedParent as exc:
+        print(f"harvest warn {job.annotation_id}: {exc}; harvesting it again without flushing "
+              "inside a sequence", file=sys.stderr)
+        return _harvest(job, per_gff_root=per_gff_root, memory_flush_units=memory_flush_units,
+                        flush_inside_seqid=False)
+
+
+def _harvest(
+    job: AnnotationJob,
+    *,
+    per_gff_root: Path,
+    memory_flush_units: int,
+    flush_inside_seqid: bool,
+) -> int:
     if job.gate is None:
         raise ValueError("job.gate is required")
     if not job.resolved_path:
@@ -203,6 +230,9 @@ def harvest_annotation(
     peak_w = 0
     mid_flushes = 0
     warned_backwards = False
+    # Hashes of the ID and transcript keys of loci written by a flush inside a seqid: a later
+    # line naming one is caught (_FlushedParent) instead of silently left out. Ints, not tuples.
+    flushed_keys: set[int] = set()
 
     next_local_id = 0
     pending_genes: list[GeneRow] = []
@@ -339,6 +369,8 @@ def harvest_annotation(
                 return
             peak_w = max(peak_w, window_w())
             for loc in open_loci[:k]:
+                flushed_keys.update(hash(key) for key in loc.id_keys)
+                flushed_keys.update(hash(key) for key in loc.transcript_keys)
                 flush_locus(loc)
             del open_loci[:k]
             mid_flushes += 1
@@ -389,7 +421,7 @@ def harvest_annotation(
                 last_start = None
             current_seqid = line.seqid
 
-            if open_loci and window_w() >= memory_flush_units:
+            if flush_inside_seqid and open_loci and window_w() >= memory_flush_units:
                 flush_finished(line.seqid, line.start)
 
             if (
@@ -461,11 +493,14 @@ def harvest_annotation(
                 continue
 
             parent_loci = resolve_parents(line.seqid, parents)
-            if not parent_loci:
-                continue
-
-            attached = _pick_attach(parent_loci, line.start, line.end)
+            attached = _pick_attach(parent_loci, line.start, line.end) if parent_loci else []
             if not attached:
+                # Nowhere to attach, but a parent of that name was written by a flush (an ID
+                # reused by an open gene does not count when the line attaches to it).
+                if flushed_keys and any(hash((line.seqid, p)) in flushed_keys for p in parents):
+                    raise _FlushedParent(
+                        f"{ft} at {line.seqid}:{line.start} names a parent written earlier "
+                        "(the GFF is not sorted by start)")
                 continue
 
             for locus in attached:

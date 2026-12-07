@@ -529,3 +529,41 @@ def test_a_repeated_gene_line_is_skipped_and_counted(tmp_path, capsys) -> None:
         assert read_shard_meta(conn)["n_duplicate_genes"] == "3"
         assert {r[0] for r in conn.execute("SELECT local_id FROM gene_xref")} <= {0, 1, 2}
         assert "3 repeated gene line(s) skipped" in capsys.readouterr().err
+
+
+def test_a_gff_not_sorted_by_start_keeps_every_child_when_flushed(tmp_path, capsys) -> None:
+    """All gene lines first, then all CDS: a flush inside the seqid writes genes whose CDS come
+    later. The harvest notices and runs again without flushing inside a seqid."""
+    lines = ["##gff-version 3"]
+    for i in range(20):
+        s = 1 + i * 1000
+        lines.append(f"chr1\t.\tgene\t{s}\t{s + 500}\t.\t+\t.\tID=g{i};Name=S{i}")
+    for i in range(20):
+        s = 1 + i * 1000
+        lines.append(f"chr1\t.\tCDS\t{s + 10}\t{s + 300}\t.\t+\t0\tID=c{i};Parent=g{i};"
+                     f"Ontology_term=GO:{i:07d}")
+    gff = tmp_path / "t.gff"
+    gff.write_text("\n".join(lines) + "\n")
+    ref_root, small_root = tmp_path / "ref", tmp_path / "small"
+    harvest_annotation(_job(gff), per_gff_root=ref_root)
+    capsys.readouterr()
+    harvest_annotation(_job(gff), per_gff_root=small_root, memory_flush_units=25)
+    assert "harvesting it again without flushing inside a sequence" in capsys.readouterr().err
+    ref = _rows(shard_sqlite_path(ref_root, "test1"))
+    assert len([r for r in ref[1] if r[1] == "go"]) == 20
+    assert _rows(shard_sqlite_path(small_root, "test1")) == ref
+
+
+def test_a_sorted_gff_is_flushed_without_a_second_pass(tmp_path, capsys) -> None:
+    gff = tmp_path / "t.gff"
+    gff.write_text(_nested_gff())
+    harvest_annotation(_job(gff), per_gff_root=tmp_path / "small", memory_flush_units=1)
+    assert "harvesting it again" not in capsys.readouterr().err
+
+
+def test_two_workers_share_the_step_budget() -> None:
+    from gene_corpus.harvest_cli import worker_cap_mb
+    assert worker_cap_mb(1200, 1) == 1200
+    assert worker_cap_mb(1200, 2) == 1000
+    assert worker_cap_mb(800, 2) == 800
+    assert worker_cap_mb(0, 2) == 0

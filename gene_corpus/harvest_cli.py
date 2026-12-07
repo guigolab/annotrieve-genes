@@ -83,6 +83,15 @@ def process_one(
 # MemoryError instead of pushing the container into the OOM killer. Typical peak: ~250 MB RSS,
 # ~350 MB address space.
 DEFAULT_MAX_MEMORY_MB = 1200
+STEP_BUDGET_MB = 2000          # CLAUDE.md: any job step under about 2 GB, all workers together
+
+
+def worker_cap_mb(max_memory_mb: int, workers: int) -> int:
+    """Each harvest process's cap: ``max_memory_mb``, lowered so that ``workers`` of them stay
+    within the step budget (2 workers: 1000 MB each). 0 (no cap) stays 0."""
+    if max_memory_mb <= 0:
+        return 0
+    return min(max_memory_mb, STEP_BUDGET_MB // max(1, workers))
 
 
 def _child(conn, job: AnnotationJob, per_gff_root: str, force: bool,
@@ -221,7 +230,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_MEMORY_MB,
         help=(f"address-space cap of each GFF's harvest process (default "
-              f"{DEFAULT_MAX_MEMORY_MB}; 0 = no cap). A GFF over it fails alone."),
+              f"{DEFAULT_MAX_MEMORY_MB}; 0 = no cap). With --workers 2, each is held to "
+              f"{STEP_BUDGET_MB // 2} so both stay within the {STEP_BUDGET_MB} MB step budget. "
+              "A GFF over it fails alone."),
     )
     add_lock_args(parser)
     parser.add_argument(
@@ -358,9 +369,13 @@ def _run(args) -> int:
 
     # Each GFF in its own process: memory is returned after every annotation, and one that
     # blows the cap (or crashes) fails alone.
+    cap_mb = worker_cap_mb(args.max_memory_mb, args.workers)
+    if cap_mb != args.max_memory_mb:
+        print(f"harvest: {args.workers} workers: each process capped at {cap_mb} MB "
+              f"(the step budget is {STEP_BUDGET_MB} MB)", file=sys.stderr, flush=True)
     for job, result, error in run_jobs(prepared, str(per_gff_root), workers=args.workers,
                                        force=force, memory_flush_units=args.memory_flush_units,
-                                       max_memory_mb=args.max_memory_mb):
+                                       max_memory_mb=cap_mb):
         if error is not None:
             errors += 1
             print(f"harvest fail {job.annotation_id}: {error}", file=sys.stderr)
