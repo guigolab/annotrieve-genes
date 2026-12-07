@@ -22,7 +22,7 @@ Memory: one open gzip reader per sidecar in a batch (about 256 x ~50 KiB) and on
 every annotation row in the build (ordinal, ids, taxid, organism, assembly, source, release
 date, GFF path, shard and sidecar fingerprints, name-row count), its lineage rows, the trial
 options and ``SCHEMA_VERSION``. So it is known before building (``predict_data_version``: the
-weekly sync skips a week where nothing changed), and a metadata-only change (a moved GFF, a
+daily sync skips a run where nothing changed), and a metadata-only change (a moved GFF, a
 corrected taxid) is a new version.
 
 Validation (no legacy tables involved): per-annotation row counts read from each sidecar

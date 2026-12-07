@@ -140,7 +140,7 @@ def publish_version(out_dir: Path, built_file: Path, stats: dict) -> Path:
     Move ``built_file`` into ``out_dir/v<data_version>/presence.sqlite`` and switch
     the ``out_dir/current`` symlink to that directory in one atomic step.
     Older version directories are left in place (the API may still have them open).
-    Used by a plain ``build``; the weekly sync stages, builds the loci files, checks, then
+    Used by a plain ``build``; the sync stages, builds the loci files, checks, then
     calls ``switch_current`` once.
     """
     version_dir = out_dir / f"v{stats['data_version']}"

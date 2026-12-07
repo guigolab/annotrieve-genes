@@ -95,7 +95,7 @@ def test_check_command_reports_the_lock(tmp_path):
     assert check() == 0
 
 
-def test_the_weekly_service_waits_for_the_lock_instead_of_spinning(tmp_path, monkeypatch):
+def test_the_scheduled_service_waits_for_the_lock_instead_of_spinning(tmp_path, monkeypatch):
     from gene_corpus import sync as sync_mod
     launched = []
 
@@ -114,7 +114,7 @@ def test_the_weekly_service_waits_for_the_lock_instead_of_spinning(tmp_path, mon
     serve.mkdir()
     (serve / "sync_status.json").write_text('{"started_at": "2000-01-03T00:00:00Z"}')   # due now
     args = sync_mod.build_parser().parse_args(["--work-dir", str(tmp_path), "--files-root", "/f",
-                                               "--weekly"])
-    sync_mod.weekly_loop(args, ["--weekly", "--work-dir", str(tmp_path), "--files-root", "/f"],
+                                               "--daily"])
+    sync_mod.schedule_loop(args, ["--daily", "--work-dir", str(tmp_path), "--files-root", "/f"],
                          clock=lambda: 4_000_000_000.0, sleep=lambda s: None, max_runs=1)
     assert launched and "--wait" in launched[0]

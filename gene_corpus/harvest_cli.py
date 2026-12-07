@@ -289,7 +289,7 @@ def _run(args) -> int:
         missing = sorted(set(annotation_ids) - got)
         if missing:
             # Annotrieve changed since the caller read its report, or its source filter disagrees:
-            # skip those, harvest the rest (the weekly sync tries the missing ones again).
+            # skip those, harvest the rest (the next sync tries the missing ones again).
             shown = ", ".join(missing[:20]) + (" ..." if len(missing) > 20 else "")
             print(f"warning: {len(missing)} annotation-id(s) not in the report, skipped: {shown}",
                   file=sys.stderr)

@@ -15,7 +15,7 @@ shard's own values are used only when the report leaves a field empty.
 Each load also compares the new report with the previous one (``added``, ``removed``,
 ``changed`` in the stats). Memory is flat: rows are read one at a time and inserted in small
 batches; the comparison runs in SQL. The loader never deletes shards (``gene_corpus.sync``
-does, after an annotation has been missing for several weekly syncs).
+does, after an annotation has been missing for several weeks of syncs).
 """
 from __future__ import annotations
 
@@ -39,10 +39,6 @@ class CatalogueError(Exception):
     """The report is unreachable, malformed or lacks required columns."""
 
 
-class CatalogueShrunk(CatalogueError):
-    """The report lost more annotations than allowed at once; the previous catalogue is kept."""
-
-
 @dataclass
 class CatalogueStats:
     rows: int = 0
@@ -56,6 +52,7 @@ class CatalogueStats:
     # compared with the previously loaded report (all rows count as added on the first load)
     added: int = 0
     removed: int = 0
+    previous_rows: int = 0                # annotations in the previously loaded report
     changed: int = 0                      # same annotation_id, other metadata
     added_ids: list[str] = field(default_factory=list)     # first few, for the logs
     removed_ids: list[str] = field(default_factory=list)
@@ -74,14 +71,26 @@ def report_url(api_base: str = DEFAULT_API_BASE) -> str:
     return f"{api_base.rstrip('/')}/annotations/report?selected_fields={REPORT_FIELDS}"
 
 
+_READ_BLOCK = 1 << 16
+
+
 def fetch_report_lines(url: str, *, timeout: float = 120.0) -> Iterator[str]:
-    """Stream the report as decoded lines (no full-body buffering)."""
+    """Stream the report as decoded lines (no full-body buffering).
+
+    Read in blocks, not line by line: http.client's line reading ends quietly when a chunked
+    stream breaks off (no closing chunk), which would hand over a shorter report as if it were
+    whole; ``read`` raises ``IncompleteRead`` there, and the fetch fails."""
     req = urllib.request.Request(url, headers={"Accept": "text/tab-separated-values",
                                                "User-Agent": "annotrieve-xrefs-catalogue"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            for raw in resp:
-                yield raw.decode("utf-8").rstrip("\r\n")
+            rest = b""
+            while block := resp.read(_READ_BLOCK):
+                *lines, rest = (rest + block).split(b"\n")
+                for raw in lines:
+                    yield raw.decode("utf-8").rstrip("\r")
+            if rest:
+                yield rest.decode("utf-8").rstrip("\r")
     except Exception as exc:
         raise CatalogueError(f"cannot fetch {url}: {exc}") from exc
 
@@ -121,17 +130,18 @@ def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
 
 
 def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str], *,
-                   files_root: str | None = None,
-                   max_removed: float | None = None) -> CatalogueStats:
+                   files_root: str | None = None) -> CatalogueStats:
     """
     Replace the ``catalogue`` table with the report rows, then apply it to the manifest:
     the report's metadata overwrites the shard's, ``in_catalogue`` is set and ``lineage``
     rebuilt for registered annotations. ``files_root`` (the GFF files root the report's
     ``bgzip_path`` is relative to) is stored and used for ``gff_path`` from then on.
 
-    ``max_removed`` (a fraction): a report without more than that share of the previous
-    report's annotations is refused (:class:`CatalogueShrunk`) and nothing changes, since a
-    catalogue that suddenly shrinks is more likely an Annotrieve fault than real removals.
+    Annotrieve's production catalogue is mirrored as it is: a report that lost annotations is
+    loaded however many it lost (``gene_corpus.sync`` warns about a large drop). Only a report
+    that is clearly broken is refused and leaves the previous catalogue in place: unreachable,
+    empty, without required columns, or cut short (its last row has fewer fields than the
+    header, as when the stream broke off mid-row).
     """
     # A stray "\r" inside a field would end the row for csv: make it a space.
     reader = csv.reader((line.replace("\r", " ") for line in lines), delimiter="\t",
@@ -146,19 +156,19 @@ def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str], *,
         raise CatalogueError(f"report lacks columns {missing}; got {header}")
 
     def col(row: list[str], name: str) -> str:
-        i = index[name]
-        return row[i] if i < len(row) else ""
+        i = index.get(name)                   # source_url and bgzip_path are optional
+        return row[i] if i is not None and i < len(row) else ""
 
     try:
         if files_root:
             _set_meta(conn, META_FILES_ROOT, str(files_root).rstrip("/"))
-        return _load(conn, reader, index, col, max_removed)
+        return _load(conn, reader, len(header), col)
     except CatalogueError:
         conn.rollback()           # keep the previous catalogue on a bad report
         raise
 
 
-def _load(conn, reader, index, col, max_removed: float | None = None) -> CatalogueStats:
+def _load(conn, reader, n_cols: int, col) -> CatalogueStats:
     stats = CatalogueStats()
     # The previous report goes to an indexed table of the manifest (NFS), in this transaction:
     # no SQLite temp table, which would spill to the host's local disk.
@@ -167,9 +177,11 @@ def _load(conn, reader, index, col, max_removed: float | None = None) -> Catalog
     conn.execute("DELETE FROM catalogue")
     batch: list[tuple] = []
     seen: set[str] = set()
+    last: list[str] = []
     for row in reader:
         if not row:
             continue
+        last = row
         stats.rows += 1
         aid = col(row, "annotation_id").strip()
         if not aid:
@@ -183,8 +195,7 @@ def _load(conn, reader, index, col, max_removed: float | None = None) -> Catalog
             aid, col(row, "assembly_accession"), col(row, "assembly_name"),
             col(row, "organism_name"), _int_or_none(col(row, "taxid")),
             col(row, "database"), col(row, "provider"),
-            col(row, "source_url") if "source_url" in index else "",
-            col(row, "bgzip_path") if "bgzip_path" in index else "",
+            col(row, "source_url"), col(row, "bgzip_path"),
             col(row, "release_date"), col(row, "taxon_lineage"),
         ))
         if len(batch) >= _BATCH:
@@ -195,15 +206,12 @@ def _load(conn, reader, index, col, max_removed: float | None = None) -> Catalog
     del seen
     if stats.rows == 0:
         raise CatalogueError("report has a header but no rows")
+    if len(last) < n_cols:
+        raise CatalogueError(f"report looks cut short: its last row has {len(last)} of "
+                             f"{n_cols} fields ({stats.rows:,} rows read)")
 
     _diff(conn, stats)
-    if max_removed is not None:
-        before = conn.execute("SELECT COUNT(*) FROM catalogue_prev").fetchone()[0]
-        if before and stats.removed > max_removed * before:
-            raise CatalogueShrunk(
-                f"the report lacks {stats.removed:,} of the previous {before:,} annotations "
-                f"({stats.removed / before:.0%}, more than {max_removed:.0%}); the previous "
-                f"catalogue is kept (first ids: {', '.join(stats.removed_ids[:5])})")
+    stats.previous_rows = conn.execute("SELECT COUNT(*) FROM catalogue_prev").fetchone()[0]
     conn.execute("DELETE FROM catalogue_prev")
     _set_meta(conn, META_LOADED_AT, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     _set_meta(conn, META_ROWS, str(stats.rows - stats.duplicate_ids - stats.skipped_blank_id))

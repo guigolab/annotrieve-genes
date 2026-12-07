@@ -1,43 +1,56 @@
 """
-Weekly sync: mirror Annotrieve's catalogue into the served index and publish it once.
+Daily sync: mirror Annotrieve's production catalogue into the served index and publish it once.
 
     python -m gene_corpus.sync --work-dir /data/gene_corpus --files-root /data/annotations
-    python -m gene_corpus.sync --weekly --work-dir ... --files-root ...   # the scheduler
+    python -m gene_corpus.sync --daily --work-dir ... --files-root ...   # the scheduler
 
-The ``annotrieve-xrefs-sync`` compose service runs it with ``--weekly``: a long-running loop
-that starts one sync (a child process) every Monday 01:00 Europe/Madrid, after Annotrieve's
-weekend jobs (import Saturday 00:00, record and file updates Sunday 03:00 and 04:00). If the
-last recorded sync started before the latest scheduled time (the container was down then),
-it runs at once; with no sync recorded yet it waits for the next slot. Paths are the
+What Annotrieve serves is what xrefs serves: an annotation Annotrieve dropped leaves the
+index at the next sync, however many were dropped at once. If Annotrieve was wrong, it is
+fixed there and the next sync follows it.
+
+The ``annotrieve-xrefs-sync`` compose service runs it with ``--daily``: a long-running loop
+that starts one sync (a child process) every day at 07:00 Europe/Madrid, after Annotrieve's
+nightly and weekly jobs (import Saturday 00:00, record and file updates Sunday 03:00 and
+04:00, the monthly prune of annotations whose source is gone on a Monday at 05:00). A day
+without changes in Annotrieve does little: the report is read, nothing is harvested, and the
+published version stays (outcome ``unchanged``). ``--weekly`` (``--weekday``) runs it once a
+week instead. If the last recorded sync started before the latest scheduled time (the
+container was down then), it runs at once; with no sync recorded yet it waits for the next
+slot. Paths are the
 container's: the corpus ``/data/gene_corpus`` (host ``/data/annotrieve/gene_corpus``) and the
 GFF files ``/data/annotations``, the names the API container uses, so the stored GFF paths
 open directly in the API. Steps of one sync, each logged to stderr:
 
 1. catalogue  Fetch Annotrieve's report (kept as ``serve/sync/report.tsv``) and load it: the
               report wins for taxid, organism, assembly, release date, lineage and GFF path.
-              Added / removed / changed are counted against last week's report; a report that
-              lacks more than ``--max-shrink`` (10%) of them is refused (``--allow-shrink``).
+              Added / removed / changed are counted against the previous report. Removals are
+              mirrored however many there are; more than ``--warn-drop`` (10%) of the previous
+              report adds a warning. Only a broken report is refused (unreachable, empty, no
+              required columns, or cut short): the sync fails here and nothing changes.
 2. harvest    Catalogue annotations of an indexed source (Ensembl, GenBank, RefSeq) whose
               shard file is missing: new ones, ones removed earlier and come back, and any
-              whose shard was lost. Failures are logged and retried next week.
+              whose shard was lost. Failures are logged and retried at the next sync.
 3. sidecars   Only the shards that need one: harvested in this run, registered but not
               ``indexed`` (pending or failed: retried), or ``indexed`` without a sidecar file.
               Shards never change after harvest (the id is the md5 of the GFF), so the others
               are not re-read. A manual ``harvest --force`` needs a manual ``sidecars`` run.
               The catalogue is re-applied at the end.
-4. absence    ``missing_syncs`` + 1 (once per ISO week) for every annotation not in the catalogue, 0 for the others.
+4. absence    ``missing_syncs`` + 1 (once per ISO week, however many syncs run in it) for every
+              annotation not in the catalogue, 0 for the others.
 5. predict    The ``data_version`` of the inputs. Equal to the published one: nothing to build
               (outcome ``unchanged``; missing loci files of the current version are built).
 6. stage      ``build --no-publish``, ``loci`` and ``loci-ref`` into ``serve/v<data_version>/``.
-              A complete ``v<data_version>`` of an earlier week (back to an earlier catalogue)
+              A complete ``v<data_version>`` of an earlier sync (back to an earlier catalogue)
               is published again without a rebuild.
 7. publish    Check the three files agree, then switch ``serve/current`` once.
-8. cleanup    Shards missing for ``--remove-after`` weeks in a row (default 4) are deleted and
+8. cleanup    Shard files missing for ``--remove-after`` weeks in a row (default 4) are deleted and
               their rows marked ``removed`` (the ordinal is kept). After a publish, version
               directories other than the new current and the one it replaced are deleted.
 
 Annotations that left the catalogue are out of the index at once (the build only takes
-``in_catalogue`` rows); only their files wait the grace period.
+``in_catalogue`` rows): searches, loci and downloads no longer return them. Only their shard
+files wait the grace period, on disk and never served, so an annotation Annotrieve brings back
+within it is served again without a new harvest.
 
 Temporary files of this process and of every step go to ``<work-dir>/serve/tmp`` on the NFS
 work area, never to the host's local ``/tmp`` or ``/var/tmp`` (``gene_corpus.scratch``); only
@@ -201,14 +214,24 @@ def fetch_report(api_base: str, dest: Path, timeout: float) -> Path:
     return dest
 
 
-def load_report(conn: sqlite3.Connection, report: Path, files_root: str,
-                max_removed: float | None = None) -> dict:
-    st = load_catalogue(conn, report_file_lines(report), files_root=files_root,
-                        max_removed=max_removed)
+def load_report(conn: sqlite3.Connection, report: Path, files_root: str) -> dict:
+    st = load_catalogue(conn, report_file_lines(report), files_root=files_root)
     return {"rows": st.rows, "added": st.added, "removed": st.removed, "changed": st.changed,
+            "previous_rows": st.previous_rows,
             "added_ids": st.added_ids, "removed_ids": st.removed_ids,
             "matched_annotations": st.matched_annotations, "catalogue_only": st.catalogue_only,
             "database_mismatch": st.database_mismatch}
+
+
+def large_drop_warning(cat: dict, max_drop: float) -> str | None:
+    """A warning when the report lost more than ``max_drop`` of the previous one's annotations.
+    The drop is mirrored all the same: Annotrieve's production catalogue is the authority."""
+    before = cat.get("previous_rows") or 0
+    if before and cat["removed"] > max_drop * before:
+        return (f"the report lost {cat['removed']:,} of the previous {before:,} annotations "
+                f"({cat['removed'] / before:.0%}, more than {max_drop:.0%}); mirrored as it is "
+                f"(first ids: {', '.join(cat['removed_ids'][:5])})")
+    return None
 
 
 def plan_shards(conn: sqlite3.Connection, per_gff: Path) -> tuple[list[str], list[str]]:
@@ -273,7 +296,7 @@ def record_absence(conn: sqlite3.Connection, today: str, week: str | None = None
 def remove_absent_shards(conn: sqlite3.Connection, per_gff: Path, remove_after: int,
                          errors: list[str] | None = None) -> list[str]:
     """Delete the shards missing for ``remove_after`` weeks in a row; mark the rows removed.
-    A shard that cannot be deleted is left as it is (tried again next week) and noted in
+    A shard that cannot be deleted is left as it is (tried again at the next sync) and noted in
     ``errors``."""
     removed = []
     rows = conn.execute(
@@ -362,18 +385,21 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         _log(f"step {name}")
 
     staged: Path | None = None
+    warnings: list[str] = []
     try:
         # 1. catalogue
         step("catalogue")
         rep_file = args.report_file or fetch_report(args.api_base, sync_dir / "report.tsv", args.timeout)
         conn = open_manifest(manifest)
         try:
-            report["catalogue"] = load_report(
-                conn, rep_file, str(args.files_root),
-                max_removed=None if args.allow_shrink else args.max_shrink)
+            report["catalogue"] = load_report(conn, rep_file, str(args.files_root))
             cat = report["catalogue"]
             _log(f"catalogue: {cat['rows']:,} rows; added {cat['added']:,}, removed {cat['removed']:,}, "
                  f"changed {cat['changed']:,}")
+            drop = large_drop_warning(cat, args.warn_drop)
+            if drop:
+                warnings.append(drop)
+                _log(f"warning: {drop}")
 
             # 2. harvest
             step("harvest")
@@ -392,7 +418,7 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
             h["shards_written"] = sum(shard_sqlite_path(per_gff, i).is_file() for i in new_ids)
             if h["shards_written"] < len(new_ids):
                 _log(f"harvest: {len(new_ids) - h['shards_written']} of {len(new_ids)} not harvested "
-                     "(see the harvest log above); they are tried again next week")
+                     "(see the harvest log above); they are tried again at the next sync")
         report["harvest"] = h
 
         # 3. sidecars (re-applies the catalogue)
@@ -453,7 +479,7 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
                     pass
             if reuse:
                 report["reused_version"] = True
-                _log(f"{target.name} is built already (an earlier week): publishing it again")
+                _log(f"{target.name} is built already (an earlier sync): publishing it again")
             else:
                 staged = target
                 if run("gene_corpus.serve_build", ["build", *w, "--no-publish"]) != 0:
@@ -480,7 +506,7 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         # 8. cleanup. The new version is live already: a failure here is a warning, not a
         # failed sync (what is left is tried again next time).
         step("cleanup")
-        warnings: list[str] = []
+        n_before = len(warnings)
         report["removed_shards"], report["removed_versions"] = [], []
         try:
             conn = open_manifest(manifest)
@@ -491,17 +517,15 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
                 conn.close()
         except (OSError, sqlite3.Error) as exc:
             warnings.append(f"shard removal: {type(exc).__name__}: {exc}")
-        # Only after a publish: an unchanged week keeps the version a rollback would use.
+        # Only after a publish: an unchanged sync keeps the version a rollback would use.
         if report["outcome"] == "published":
             try:
                 report["removed_versions"] = prune_versions(
                     out_dir, {f"v{dv}"} | ({live.name} if live else set()), warnings)
             except OSError as exc:
                 warnings.append(f"version pruning: {type(exc).__name__}: {exc}")
-        if warnings:
-            report["warnings"] = warnings
-            for w_ in warnings:
-                _log(f"cleanup warning: {w_}")
+        for w_ in warnings[n_before:]:
+            _log(f"cleanup warning: {w_}")
         _log(f"cleanup: {len(report['removed_shards'])} shards, versions {report['removed_versions'] or 'none'}")
     except (Exception, KeyboardInterrupt) as exc:   # any failure: report it, clean up, exit 1
         report["outcome"] = "failed"
@@ -520,6 +544,8 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         except OSError as cleanup_exc:
             _log(f"cleanup after the failure did not finish: {cleanup_exc}")
     finally:
+        if warnings:
+            report["warnings"] = warnings
         report["finished_at"] = _utc()
         for name, s in report["steps"].items():
             s.setdefault("finished_at", report["finished_at"])
@@ -536,26 +562,31 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
 
 
 # --------------------------------------------------------------------------
-# --weekly: the scheduler loop
+# --daily / --weekly: the scheduler loop
 # --------------------------------------------------------------------------
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-_LOOP_FLAGS = {"--weekly": 0, "--weekday": 1, "--at": 1, "--timezone": 1}
+_LOOP_FLAGS = {"--daily": 0, "--weekly": 0, "--weekday": 1, "--at": 1, "--timezone": 1}
 
 
-def latest_slot(now: datetime, weekday: int, hour: int, minute: int) -> datetime:
-    """The most recent scheduled time at or before ``now`` (``now`` is zone-aware)."""
-    day = now.date() - timedelta(days=(now.weekday() - weekday) % 7)
+def latest_slot(now: datetime, weekday: int | None, hour: int, minute: int) -> datetime:
+    """The most recent scheduled time at or before ``now`` (``now`` is zone-aware).
+    ``weekday`` None: every day."""
+    period = 1 if weekday is None else 7
+    back = 0 if weekday is None else (now.weekday() - weekday) % 7
+    day = now.date() - timedelta(days=back)
     slot = datetime(day.year, day.month, day.day, hour, minute, tzinfo=now.tzinfo)
-    return slot if slot <= now else slot - timedelta(days=7)
+    return slot if slot <= now else slot - timedelta(days=period)
 
 
-def next_slot(now: datetime, weekday: int, hour: int, minute: int) -> datetime:
-    """The first scheduled time after ``now``. Wall-clock arithmetic: DST changes keep 01:00."""
+def next_slot(now: datetime, weekday: int | None, hour: int, minute: int) -> datetime:
+    """The first scheduled time after ``now``. Wall-clock arithmetic: DST changes keep the hour."""
     slot = latest_slot(now, weekday, hour, minute)
-    return datetime(slot.year, slot.month, slot.day, hour, minute, tzinfo=now.tzinfo) + timedelta(days=7)
+    period = 1 if weekday is None else 7
+    return datetime(slot.year, slot.month, slot.day, hour, minute,
+                    tzinfo=now.tzinfo) + timedelta(days=period)
 
 
-RETRY_AFTER = timedelta(hours=6)   # a failed weekly sync is tried again this long after it ended
+RETRY_AFTER = timedelta(hours=6)   # a failed sync is tried again this long after it ended
 MAX_RETRIES = 3                    # at most this many tries after the slot's first run
 
 
@@ -587,8 +618,9 @@ def _runs_since(out_dir: Path, since: datetime) -> int:
     return n
 
 
-def next_run(now: datetime, out_dir: Path, weekday: int, hour: int, minute: int) -> datetime:
-    """When the weekly service starts its next sync (``now`` or earlier: at once).
+def next_run(now: datetime, out_dir: Path, weekday: int | None, hour: int,
+             minute: int) -> datetime:
+    """When the scheduler starts its next sync (``now`` or earlier: at once).
 
     The slot's sync runs at the slot, or at once if the container was down then. A sync that failed
     (Annotrieve unreachable, a redeploy, a crashed step) is tried again ``RETRY_AFTER`` after it
@@ -624,13 +656,15 @@ def child_argv(argv: list[str]) -> list[str]:
     return out
 
 
-def weekly_loop(args, argv: list[str], *, clock: Callable[[], float] = time.time,
-                sleep: Callable[[float], None] = time.sleep,
-                launch: Callable[[list[str]], subprocess.Popen] | None = None,
-                max_runs: int | None = None) -> int:
-    """Run one sync per scheduled slot, forever (or ``max_runs`` times, for tests)."""
+def schedule_loop(args, argv: list[str], *, clock: Callable[[], float] = time.time,
+                  sleep: Callable[[float], None] = time.sleep,
+                  launch: Callable[[list[str]], subprocess.Popen] | None = None,
+                  max_runs: int | None = None) -> int:
+    """Run one sync per scheduled slot (every day with ``--daily``, one weekday with
+    ``--weekly``), forever (or ``max_runs`` times, for tests)."""
     tz = ZoneInfo(args.timezone)
-    weekday = WEEKDAYS.index(args.weekday)
+    weekday = None if args.daily else WEEKDAYS.index(args.weekday)
+    every = "daily" if weekday is None else f"weekly {args.weekday}"
     hour, minute = (int(x) for x in args.at.split(":"))
     out_dir = args.work_dir / "serve"
     child = child_argv(argv)
@@ -653,28 +687,28 @@ def weekly_loop(args, argv: list[str], *, clock: Callable[[], float] = time.time
                                     cwd=REPO_ROOT, env=env)
 
     last = _last_status(out_dir)
-    _log(f"weekly: {args.weekday} {args.at} {args.timezone}; last sync "
+    _log(f"schedule: {every} {args.at} {args.timezone}; last sync "
          + (f"{last['started_at']} ({last.get('outcome')})" if last else "none recorded"))
     runs = 0
     while not state["stop"]:
         now = datetime.fromtimestamp(clock(), tz)
         target = next_run(now, out_dir, weekday, hour, minute)
         if target > now:
-            _log(f"weekly: next sync {target.isoformat()}")
+            _log(f"schedule: next sync {target.isoformat()}")
             while not state["stop"] and clock() < target.timestamp():
                 sleep(min(1.0, max(0.0, target.timestamp() - clock())))   # docker stop: quick exit
             if state["stop"]:
                 break
         else:
-            _log("weekly: running now (missed slot or retry due)")
+            _log("schedule: running now (missed slot or retry due)")
         state["proc"] = launch(child)
         code = state["proc"].wait()
         state["proc"] = None
-        _log(f"weekly: sync exited {code}")
+        _log(f"schedule: sync exited {code}")
         runs += 1
         if max_runs is not None and runs >= max_runs:
             break
-    _log("weekly: stopped")
+    _log("schedule: stopped")
     return 0
 
 
@@ -690,11 +724,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--timeout", type=float, default=600.0, help="report download timeout (s)")
     ap.add_argument("--remove-after", type=int, default=4,
                     help="delete a shard after this many weeks in a row without it (default 4)")
-    ap.add_argument("--max-shrink", type=float, default=0.10,
-                    help="refuse a report that lacks more than this share of last week's "
-                         "annotations (default 0.10)")
-    ap.add_argument("--allow-shrink", action="store_true",
-                    help="accept a report that lost more than --max-shrink (after checking it)")
+    ap.add_argument("--warn-drop", type=float, default=0.10,
+                    help="warn (in sync_status.json) when the report lost more than this "
+                         "share of the previous report's annotations; the drop is mirrored all "
+                         "the same (default 0.10)")
     ap.add_argument("--harvest-workers", type=int, default=1, choices=(1, 2))
     ap.add_argument("--memory-flush-units", type=int, default=200_000,
                     help="harvest locus window (lower = less memory; default 200000)")
@@ -704,13 +737,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"one run at a time, shared with the manual build commands (local disk; "
                          f"default {DEFAULT_LOCK_FILE})")
     ap.add_argument("--wait", action="store_true",
-                    help="wait while the lock is held instead of exiting 75 (the weekly service "
+                    help="wait while the lock is held instead of exiting 75 (the scheduler "
                          "waits for a manual command to finish)")
-    ap.add_argument("--weekly", action="store_true",
-                    help="keep running and start one sync per week (the compose service)")
+    loop = ap.add_mutually_exclusive_group()
+    loop.add_argument("--daily", action="store_true",
+                      help="keep running and start one sync per day (the compose service)")
+    loop.add_argument("--weekly", action="store_true",
+                      help="keep running and start one sync per week (--weekday)")
     ap.add_argument("--weekday", choices=WEEKDAYS, default="mon", help="with --weekly (default mon)")
-    ap.add_argument("--at", default="01:00", help="with --weekly: HH:MM local time (default 01:00)")
-    ap.add_argument("--timezone", default="Europe/Madrid", help="with --weekly (default Europe/Madrid)")
+    ap.add_argument("--at", default="07:00",
+                    help="with --daily / --weekly: HH:MM local time (default 07:00)")
+    ap.add_argument("--timezone", default="Europe/Madrid",
+                    help="with --daily / --weekly (default Europe/Madrid)")
     return ap
 
 
@@ -720,7 +758,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.remove_after < 1:
         print("--remove-after must be at least 1", file=sys.stderr)
         return 2
-    if args.weekly:
+    if args.daily or args.weekly:
         try:
             ZoneInfo(args.timezone)
             hour, minute = (int(x) for x in args.at.split(":"))
@@ -729,7 +767,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             print(f"bad --at {args.at!r} or --timezone {args.timezone!r}", file=sys.stderr)
             return 2
-        return weekly_loop(args, argv)
+        return schedule_loop(args, argv)
     try:
         with work_lock(args.lock_file, wait=args.wait):
             signal.signal(signal.SIGTERM, _on_signal)

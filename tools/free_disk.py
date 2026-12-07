@@ -24,7 +24,7 @@ What it looks at (each line of the report is one item with its size):
 
 Nothing is followed through symlinks and nothing outside --work-dir and --results-dir is touched.
 
---apply refuses (exit 75) while the weekly sync runs, since it would delete what the sync is
+--apply refuses (exit 75) while the sync runs, since it would delete what the sync is
 writing; --wait waits for the sync to finish instead. The lock is the sync container's
 (``docker exec annotrieve-xrefs-sync python -m gene_corpus.lock --check``), or --lock-file when
 that file exists here (run inside the container).

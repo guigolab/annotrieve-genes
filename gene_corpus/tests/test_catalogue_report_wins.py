@@ -1,4 +1,4 @@
-"""Catalogue rules for the weekly sync: the report wins, the GFF path follows it, reports are compared."""
+"""Catalogue rules for the sync: the report wins, the GFF path follows it, reports are compared."""
 from __future__ import annotations
 
 import sqlite3
@@ -128,3 +128,100 @@ def test_a_carriage_return_inside_a_field_keeps_the_row_whole(tmp_path):
     got = {r.annotation_id: r for r in parse_report_rows(rep)}      # the harvest's reader
     assert set(got) == {"a1", "a2"} and got["a1"].organism_name == "Homo sapiens"
     assert got["a1"].database == "RefSeq"
+
+
+# --- mirroring: every drop is loaded, only a broken report is refused ----------------------------
+
+def test_a_report_that_lost_most_annotations_is_loaded(tmp_path):
+    conn = manifest_with(tmp_path, "a1", "a2", "a3")
+    load_catalogue(conn, [HEADER, row("a1"), row("a2"), row("a3")])
+    st = load_catalogue(conn, [HEADER, row("a1")])
+    assert (st.removed, st.previous_rows) == (2, 3)
+    assert {a for (a,) in conn.execute("SELECT annotation_id FROM annotation WHERE in_catalogue=1")} == {"a1"}
+
+
+def test_a_cut_short_report_is_refused_and_the_previous_catalogue_stays(tmp_path):
+    import pytest
+    from gene_corpus.sql.catalogue import CatalogueError
+    conn = manifest_with(tmp_path, "a1", "a2")
+    load_catalogue(conn, [HEADER, row("a1"), row("a2")])
+    cut = row("a2")[:row("a2").index("\t", 20)]                  # broke off after a few fields
+    with pytest.raises(CatalogueError, match="cut short"):
+        load_catalogue(conn, [HEADER, row("a1"), cut])
+    assert conn.execute("SELECT COUNT(*) FROM catalogue").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM annotation WHERE in_catalogue=1").fetchone()[0] == 2
+
+
+def test_a_report_without_the_optional_columns_loads(tmp_path):
+    conn = manifest_with(tmp_path, "a1")
+    head = HEADER.split("\t")
+    keep = [i for i, c in enumerate(head) if c not in ("source_url", "bgzip_path", "csi_path")]
+    pick = lambda line: "\t".join(line.split("\t")[i] for i in keep)   # noqa: E731
+    st = load_catalogue(conn, [pick(HEADER), pick(row("a1"))], files_root="/r")
+    assert st.rows == 1 and fields(conn, "a1")[5] == "/gff/a1.gff.gz"
+
+
+def test_a_stream_that_breaks_off_is_a_fetch_error(tmp_path):
+    """Annotrieve streams the report chunked: a connection lost mid-stream must fail the fetch,
+    not hand the loader a shorter report."""
+    import socket
+    import threading
+    import pytest
+    from gene_corpus.sql.catalogue import CatalogueError, fetch_report_lines
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+
+    def serve():
+        c, _ = srv.accept()
+        c.recv(65536)
+        body = (HEADER + "\n" + row("a1") + "\n").encode()
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/tab-separated-values\r\n"
+                  b"Transfer-Encoding: chunked\r\n\r\n"
+                  + f"{len(body):x}\r\n".encode() + body + b"\r\n")   # no closing 0-chunk
+        c.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    url = f"http://127.0.0.1:{srv.getsockname()[1]}/annotations/report"
+    with pytest.raises(CatalogueError, match="cannot fetch"):
+        list(fetch_report_lines(url, timeout=5))
+    t.join(5)
+    srv.close()
+
+
+def test_fetch_yields_every_line_of_a_whole_stream(tmp_path):
+    """Lines split across read blocks come out whole; a last line without "\\n" is kept."""
+    import http.server
+    import threading
+    from gene_corpus.sql import catalogue as cat_mod
+
+    body = (HEADER + "\n" + "\n".join(row(f"a{i}") for i in range(50))).encode()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for i in range(0, len(body), 777):
+                part = body[i:i + 777]
+                self.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.handle_request, daemon=True).start()
+    import pytest
+    mp = pytest.MonkeyPatch()
+    mp.setattr(cat_mod, "_READ_BLOCK", 100)                      # many lines span two blocks
+    try:
+        lines = list(cat_mod.fetch_report_lines(f"http://127.0.0.1:{srv.server_port}/", timeout=5))
+    finally:
+        mp.undo()
+        srv.server_close()
+    assert lines == body.decode().split("\n")

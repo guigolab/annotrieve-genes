@@ -1,5 +1,5 @@
 """
-One writer at a time on the work area: the weekly sync and the manual commands that change it
+One writer at a time on the work area: the scheduled sync and the manual commands that change it
 (``serve_build`` catalogue/sidecars/build/loci/loci-ref/publish, ``harvest``,
 ``tools/free_disk.py --apply``) share an exclusive lock on a local file (flock is unreliable on
 NFS). A manual command refuses at once with exit 75 while a sync runs, or waits with ``--wait``.

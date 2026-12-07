@@ -13,8 +13,8 @@ Work is split so it can run in parallel without SQLite write contention:
 * ``record_result`` (the single manifest-owning process): register the annotation
   and store the outcome.
 
-Weekly sync (``gene_corpus.sync``) counts, per annotation, how many weeks in a row its sync did not
-find it in Annotrieve's catalogue (``missing_syncs``, since ``missing_since``); after
+The sync (``gene_corpus.sync``) counts, per annotation, how many weeks in a row no sync
+found it in Annotrieve's catalogue (``missing_syncs``, since ``missing_since``); after
 4 of them (``sync --remove-after``) its shard is deleted and the row is marked ``removed`` (the
 ordinal stays reserved; the same annotation_id coming back is harvested again under it).
 """

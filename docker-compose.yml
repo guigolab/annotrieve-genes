@@ -99,9 +99,9 @@ services:
     networks:
       - monstre
 
-  # Weekly mirror of Annotrieve's catalogue into the index (gene_corpus/sync.py --weekly): one
-  # sync every Monday 01:00 Europe/Madrid, published to /data/gene_corpus/serve/current, which the
-  # API picks up by itself. Same image as the API. Run one now:
+  # Daily mirror of Annotrieve's production catalogue into the index (gene_corpus/sync.py --daily):
+  # one sync every day at 07:00 Europe/Madrid, after Annotrieve's nightly, weekend and monthly
+  # prune jobs, published to /data/gene_corpus/serve/current, which the API picks up by itself. Same image as the API. Run one now:
   #   docker compose exec annotrieve-xrefs-sync python -m gene_corpus.sync --work-dir /data/gene_corpus --files-root /data/annotations
   annotrieve-xrefs-sync:
     # Same image as the API (same build, same tag: built once, stored once).
@@ -116,7 +116,7 @@ services:
     # The owner of /data/annotrieve/gene_corpus on the host (set GENE_CORPUS_UID / GENE_CORPUS_GID in .env).
     user: "${GENE_CORPUS_UID:-1000}:${GENE_CORPUS_GID:-1000}"
     working_dir: /home/appuser
-    command: ["python", "-m", "gene_corpus.sync", "--weekly",
+    command: ["python", "-m", "gene_corpus.sync", "--daily",
               "--work-dir", "/data/gene_corpus", "--files-root", "/data/annotations"]
     # Memory budget of every build step (CLAUDE.md: 2 GB per job step); steps run one at a time.
     mem_limit: 2g

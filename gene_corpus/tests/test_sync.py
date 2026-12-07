@@ -1,4 +1,4 @@
-"""Weekly sync: harvest new ids, publish once, skip unchanged weeks, remove absent shards later."""
+"""Sync: harvest new ids, publish once, skip unchanged runs, mirror drops, remove absent shards later."""
 from __future__ import annotations
 
 import fcntl
@@ -69,11 +69,9 @@ def run_sync(env, ids, fake=None, *extra):
     rep = tmp / "report.tsv"
     rep.write_text("\n".join([HEADER, *(row(a, db="Community" if a.startswith("c") else "RefSeq",
                                             bgzip=f"/10090/GCF_9/{a}.gff.gz") for a in ids)]) + "\n")
-    # Test catalogues are tiny (one id gone = 50%): the shrink guard has tests of its own.
-    guard = [] if "--max-shrink" in extra else ["--allow-shrink"]
     args = sync_mod.build_parser().parse_args([
         "--work-dir", str(work), "--files-root", "/files", "--report-file", str(rep),
-        "--sidecar-workers", "1", "--lock-file", str(tmp / "lock"), *guard, *extra])
+        "--sidecar-workers", "1", "--lock-file", str(tmp / "lock"), *extra])
     fake = fake or Fake(work)
     return sync_mod.sync(args, run=fake), fake
 
@@ -174,22 +172,45 @@ def test_retries_in_one_week_count_absence_once(env, monkeypatch):
     assert (work / "per_gff" / "a1" / "genes.sqlite").is_file()
 
 
-def test_a_report_that_lost_too_many_annotations_is_refused(tmp_path):
+def test_a_large_drop_is_mirrored_at_once_with_a_warning(tmp_path):
     work = tmp_path / "corpus"
     ids = [f"a{i}" for i in range(20)]
     for aid in ids:
         shard(work / "per_gff", aid)
     env = (work, tmp_path)
-    first = run_sync(env, ids, None, "--max-shrink", "0.10")[0]
+    assert run_sync(env, ids)[0]["outcome"] == "published"
+    small = run_sync(env, ids[:18])[0]                                  # 2 of 20: 10%, no warning
+    assert small["outcome"] == "published" and "warnings" not in small
+    big = run_sync(env, ids[:6])[0]                                     # 12 of 18 gone at once
+    assert big["outcome"] == "published" and served_ids(work) == set(ids[:6])
+    assert len(big["warnings"]) == 1 and "lost 12 of the previous 18" in big["warnings"][0]
+    status = json.loads((work / "serve" / "sync_status.json").read_text())
+    assert status["outcome"] == "published" and status["warnings"] == big["warnings"]
+    # the shard files wait the grace period: back within it, served again with no harvest
+    assert sync_mod.shard_sqlite_path(work / "per_gff", "a19").is_file()
+    assert big["removed_shards"] == []
+    fake = Fake(work)
+    back = run_sync(env, ids, fake)[0]
+    assert back["outcome"] == "published" and served_ids(work) == set(ids)
+    assert back["harvest"]["requested"] == 0
+
+
+def test_a_cut_short_report_is_refused_and_nothing_changes(env):
+    work, tmp = env
+    first = run_sync(env, ["a0", "a1"])[0]
     assert first["outcome"] == "published"
-    ok = run_sync(env, ids[:18], None, "--max-shrink", "0.10")[0]       # 2 of 20: 10%, allowed
-    assert ok["outcome"] == "published"
-    bad = run_sync(env, ids[:12], None, "--max-shrink", "0.10")[0]      # 6 of 18: refused
+    rep = tmp / "report.tsv"
+    full = "\n".join([HEADER, row("a0", db="RefSeq", bgzip="/10090/GCF_9/a0.gff.gz"),
+                      row("a1", db="RefSeq", bgzip="/10090/GCF_9/a1.gff.gz")])
+    rep.write_text(full[: full.rindex("\t")] + "\n")                  # stream broke off mid-row
+    args = sync_mod.build_parser().parse_args([
+        "--work-dir", str(work), "--files-root", "/files", "--report-file", str(rep),
+        "--sidecar-workers", "1", "--lock-file", str(tmp / "lock")])
+    bad = sync_mod.sync(args, run=Fake(work))
     assert bad["outcome"] == "failed" and bad["failed_step"] == "catalogue"
-    assert "more than 10%" in bad["error"] and current(work) == f"v{ok['data_version']}"
-    assert manifest(work).execute("SELECT COUNT(*) FROM catalogue").fetchone()[0] == 18
-    forced = run_sync(env, ids[:12])[0]                                 # --allow-shrink
-    assert forced["outcome"] == "published" and len(served_ids(work)) == 12
+    assert "cut short" in bad["error"]
+    assert current(work) == f"v{first['data_version']}" and served_ids(work) == {"a0", "a1"}
+    assert manifest(work).execute("SELECT COUNT(*) FROM catalogue").fetchone()[0] == 2
 
 
 def test_older_versions_are_pruned_keeping_current_and_previous(env):
@@ -415,7 +436,7 @@ def test_every_step_gets_the_nfs_scratch_dir(env):
     assert conn.execute("PRAGMA temp_store_directory").fetchone()[0] == scratch
 
 
-# ---- --weekly scheduler -------------------------------------------------------------
+# ---- --daily / --weekly scheduler ---------------------------------------------------
 from datetime import datetime as _dt
 from zoneinfo import ZoneInfo as _Zone
 
@@ -432,10 +453,28 @@ def test_slots_are_monday_01_madrid_across_dst():
     assert (nxt.hour, nxt.utcoffset().total_seconds()) == (1, 7200)
 
 
+def test_daily_slots_are_07_madrid_across_dst():
+    at = lambda *a: _dt(*a, tzinfo=MADRID)                       # noqa: E731
+    assert sync_mod.latest_slot(at(2026, 12, 7, 6, 59), None, 7, 0) == at(2026, 12, 6, 7, 0)
+    assert sync_mod.latest_slot(at(2026, 12, 7, 7, 0), None, 7, 0) == at(2026, 12, 7, 7, 0)
+    assert sync_mod.next_slot(at(2026, 12, 7, 7, 0), None, 7, 0) == at(2026, 12, 8, 7, 0)
+    assert sync_mod.next_slot(at(2026, 12, 31, 23, 0), None, 7, 0) == at(2027, 1, 1, 7, 0)
+    # the night of the spring change (Sun 29 Mar 2026, 02:00 -> 03:00): still 07:00 local
+    nxt = sync_mod.next_slot(at(2026, 3, 28, 12, 0), None, 7, 0)
+    assert (nxt.day, nxt.hour, nxt.utcoffset().total_seconds()) == (29, 7, 7200)
+
+
 def test_child_argv_drops_only_the_scheduler_options():
     argv = ["--weekly", "--work-dir", "/w", "--at", "02:30", "--timezone=UTC", "--weekday", "sun",
             "--files-root", "/f"]
     assert sync_mod.child_argv(argv) == ["--work-dir", "/w", "--files-root", "/f"]
+    assert sync_mod.child_argv(["--daily", "--work-dir", "/w", "--at=07:00"]) == ["--work-dir", "/w"]
+
+
+def test_daily_and_weekly_are_exclusive():
+    with pytest.raises(SystemExit):
+        sync_mod.build_parser().parse_args(["--daily", "--weekly", "--work-dir", "/w",
+                                            "--files-root", "/f"])
 
 
 class _Proc:
@@ -449,14 +488,14 @@ class _Proc:
         return self.code
 
 
-def _loop(tmp_path, now, status_started=None, max_runs=1):
+def _loop(tmp_path, now, status_started=None, max_runs=1, mode=("--weekly", "--at", "01:00")):
     serve = tmp_path / "serve"
     serve.mkdir(parents=True, exist_ok=True)
     if status_started:
         (serve / "sync_status.json").write_text(json.dumps({"started_at": status_started}))
     clock = {"t": now.timestamp()}
     launched = []
-    argv = ["--weekly", "--work-dir", str(tmp_path), "--files-root", "/f"]
+    argv = [*mode, "--work-dir", str(tmp_path), "--files-root", "/f"]
     args = sync_mod.build_parser().parse_args(argv)
 
     def launch(a):
@@ -466,8 +505,39 @@ def _loop(tmp_path, now, status_started=None, max_runs=1):
     def sleep(s):
         clock["t"] += s
 
-    sync_mod.weekly_loop(args, argv, clock=lambda: clock["t"], sleep=sleep, launch=launch, max_runs=max_runs)
+    sync_mod.schedule_loop(args, argv, clock=lambda: clock["t"], sleep=sleep, launch=launch,
+                           max_runs=max_runs)
     return launched
+
+
+DAILY = ("--daily",)
+
+
+def test_daily_waits_for_07_the_next_day(tmp_path):
+    # today's 07:00 sync already ran (06:00:05 UTC); it is 17:00
+    launched = _loop(tmp_path, _dt(2026, 12, 7, 17, 0, tzinfo=MADRID), "2026-12-07T06:00:05Z",
+                     mode=DAILY)
+    (argv, when), = launched
+    assert argv == ["--work-dir", str(tmp_path), "--files-root", "/f"]
+    assert when == _dt(2026, 12, 8, 7, 0, tzinfo=MADRID)
+
+
+def test_daily_catches_up_a_missed_day_at_once(tmp_path):
+    # last sync yesterday 07:00; the container was down at 07:00 today and is back at 09:00
+    launched = _loop(tmp_path, _dt(2026, 12, 7, 9, 0, tzinfo=MADRID), "2026-12-06T06:00:05Z",
+                     mode=DAILY)
+    assert launched[0][1] == _dt(2026, 12, 7, 9, 0, tzinfo=MADRID)
+
+
+def test_daily_retries_a_failed_sync_before_the_next_day(tmp_path):
+    _history(tmp_path, ["2026-12-07T06:00:05Z"])                   # 07:00 Madrid, failed
+    launched = _loop(tmp_path, _dt(2026, 12, 7, 8, 0, tzinfo=MADRID), mode=DAILY)
+    assert launched[0][1] == _dt(2026, 12, 7, 13, 0, 59, tzinfo=MADRID)
+    # after three retries (the last at 01:00), the next try is the 07:00 slot
+    _history(tmp_path, ["2026-12-07T06:00:05Z", "2026-12-07T12:00:15Z", "2026-12-07T18:00:25Z",
+                        "2026-12-08T00:00:35Z"])
+    launched = _loop(tmp_path, _dt(2026, 12, 8, 2, 0, tzinfo=MADRID), mode=DAILY)
+    assert launched[0][1] == _dt(2026, 12, 8, 7, 0, tzinfo=MADRID)
 
 
 def test_weekly_waits_for_monday_01(tmp_path):
@@ -530,14 +600,14 @@ def test_weekly_stops_on_sigterm_while_waiting(tmp_path):
     import signal as _signal
     serve = tmp_path / "serve"
     serve.mkdir(parents=True)
-    argv = ["--weekly", "--work-dir", str(tmp_path), "--files-root", "/f"]
+    argv = ["--daily", "--work-dir", str(tmp_path), "--files-root", "/f"]
     args = sync_mod.build_parser().parse_args(argv)
     clock = {"t": _dt(2026, 11, 30, 17, 0, tzinfo=MADRID).timestamp()}
 
     def sleep(s):
         _signal.getsignal(_signal.SIGTERM)(_signal.SIGTERM, None)
 
-    assert sync_mod.weekly_loop(args, argv, clock=lambda: clock["t"], sleep=sleep,
+    assert sync_mod.schedule_loop(args, argv, clock=lambda: clock["t"], sleep=sleep,
                                 launch=lambda a: pytest.fail("must not start")) == 0
 
 
@@ -617,7 +687,7 @@ def test_a_cleanup_error_after_publish_is_a_warning_and_is_retried(env, monkeypa
     monkeypatch.setattr(sync_mod.shutil, "rmtree", real)
     later, _ = run_sync(env, ["a0"])
     assert later["outcome"] == "published" and f"v{seen[0]}" in later["removed_versions"]
-    assert "warnings" not in later
+    assert not any("busy" in w for w in later.get("warnings", []))   # only the drop warning
 
 
 def test_back_to_an_earlier_catalogue_republishes_its_version_without_a_rebuild(env):

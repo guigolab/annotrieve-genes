@@ -17,7 +17,7 @@ from settings import presence_dir
 
 router = APIRouter()
 
-# Written by the weekly sync (gene_corpus/sync.py) next to the ``current`` link.
+# Written by the daily sync (gene_corpus/sync.py) next to the ``current`` link.
 SYNC_STATUS_FILE = "sync_status.json"
 _SYNC_KEYS = ("started_at", "finished_at", "outcome", "failed_step", "data_version")
 
@@ -36,7 +36,7 @@ def _build_dates(conn: sqlite3.Connection) -> dict:
 
 
 def _last_sync() -> dict | None:
-    """The latest weekly sync's outcome, or None when no sync has run (or its file is unreadable)."""
+    """The latest sync's outcome, or None when no sync has run (or its file is unreadable)."""
     root = presence_dir()
     if root is None:
         return None
