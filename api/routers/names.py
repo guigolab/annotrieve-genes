@@ -1,8 +1,9 @@
 """Gene-name prefix discovery (``/names``)."""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from helpers.concurrency import names_slot
 from helpers.cursor import QueryError
 from helpers.errors import http_for_query_error
 from helpers.strict import reject_unknown_params
@@ -26,7 +27,8 @@ def _open_loci():
 _GET_PARAMS = ("prefix", "include_taxids", "exclude_taxids", "alias", "sources")
 
 
-@router.get("/names")
+@router.get("/names", dependencies=[Depends(names_slot)],
+            responses={503: {"description": "names_busy: too many /names requests at once (Retry-After)"}})
 def get_names(
     request: Request,
     prefix: str = Query(

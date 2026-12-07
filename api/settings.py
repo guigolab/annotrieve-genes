@@ -67,6 +67,9 @@ class Settings:
 
     # Concurrent /hits requests per worker (each can hold tens of MB while it builds its answer).
     HITS_MAX_INFLIGHT: int = _env_int("HITS_MAX_INFLIGHT", 5)
+    # Concurrent /names requests per worker (with a taxon or source filter one can read millions of
+    # locus rows); over it 503 names_busy with Retry-After.
+    NAMES_MAX_INFLIGHT: int = _env_int("NAMES_MAX_INFLIGHT", 4)
 
     # On-disk annotation GFFs (same host tree as Annotrieve).
     ANNOTATIONS_DIR: str = os.getenv("ANNOTATIONS_DIR", "")

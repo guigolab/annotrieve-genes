@@ -15,6 +15,7 @@ _HITS_SEMAPHORE = threading.Semaphore(HITS_MAX_INFLIGHT)
 _ANNOTATIONS_SEMAPHORE = threading.Semaphore(max(1, int(settings.ANNOTATIONS_MAX_INFLIGHT)))
 _LOCI_SEMAPHORE = threading.Semaphore(max(1, int(settings.LOCI_MAX_INFLIGHT)))
 _PLAN_SEMAPHORE = threading.Semaphore(max(1, int(settings.SEQUENCES_PLAN_MAX_INFLIGHT)))
+_NAMES_SEMAPHORE = threading.Semaphore(max(1, int(settings.NAMES_MAX_INFLIGHT)))
 
 
 class BusyError(Exception):
@@ -76,6 +77,24 @@ def annotations_slot() -> Iterator[None]:
         yield
     finally:
         _ANNOTATIONS_SEMAPHORE.release()
+
+
+def names_slot() -> Iterator[None]:
+    """FastAPI dependency for ``/names``: at most N at once per worker; the rest are refused at once
+    with 503 ``names_busy`` and ``Retry-After``."""
+    if not _NAMES_SEMAPHORE.acquire(blocking=False):
+        from helpers.errors import error_detail
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=503,
+            detail=error_detail("names_busy", "too many concurrent name requests; retry shortly"),
+            headers={"Retry-After": "2"},
+        )
+    try:
+        yield
+    finally:
+        _NAMES_SEMAPHORE.release()
 
 
 @contextmanager

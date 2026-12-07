@@ -34,7 +34,7 @@ Paged list endpoints use `limit`, `offset`, and exact `total`:
 
 Failed responses: `{"detail": {"code": "...", "message": "..."}}`. Validation failures are **422** with `code=validation_error`. An unexpected server error is **500** `internal_error` (the cause is in the server log, not in the answer); a failed read of the index on the network drive is **503** `index_unavailable` with `Retry-After`.
 
-Production rate limits: **3 req/s per IP**, ~**20 req/s** globally. Saturated `/hits` concurrency returns **503** with `Retry-After: 1`.
+Production rate limits: **3 req/s per IP**, ~**20 req/s** globally. Saturated `/hits` concurrency returns **503** with `Retry-After: 1`. Saturated `/names` concurrency (`NAMES_MAX_INFLIGHT`, 4 per worker) returns **503** `names_busy` with `Retry-After: 2`.
 
 ---
 

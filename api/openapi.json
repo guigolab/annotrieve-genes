@@ -2672,6 +2672,9 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "description": "names_busy: too many /names requests at once (Retry-After)"
           }
         },
         "summary": "Get Names",
