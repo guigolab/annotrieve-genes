@@ -974,6 +974,31 @@ def test_any_error_while_the_worker_stops_requeues_instead_of_failing(seq_client
     assert st["state"] == "queued" and st["attempts"] == 0 and st["error"] is None
 
 
+@pytest.mark.parametrize("how", ["interrupted", "error"])
+def test_a_download_deleted_while_its_worker_stops_is_not_queued_again(seq_client, monkeypatch,
+                                                                       how):
+    from collections import Counter
+    from services import seq_runner
+    from services.seq_results import read_status
+    client, _ = seq_client
+    rid = _queued(client)
+
+    def export_deleted_then_stop(req, items, *, out_dir, total, progress, **_):
+        assert client.delete(f"/downloads/{rid}").status_code == 204    # 204: gone or going
+        seq_runner._stop.set()
+        if how == "interrupted":
+            progress(1, total, Counter())
+        raise RuntimeError("Cannot send a request, as the client has been closed.")
+
+    monkeypatch.setattr(seq_runner, "run_export", export_deleted_then_stop)
+    seq_runner._stop.clear()                                # _queued stopped the runner thread
+    seq_runner.run_pending_once(stoppable=True)
+    seq_runner._stop.clear()
+    assert read_status(rid) is None and not seq_runner.result_dir(rid).exists()
+    monkeypatch.undo()
+    assert seq_runner.run_pending_once() == 0                # nothing left to run
+
+
 def test_a_download_stopped_by_a_shutdown_gets_its_attempt_back(seq_client):
     import time as _time
     from services import seq_runner
@@ -1134,6 +1159,28 @@ def test_plan_requests_read_through_the_shared_index_pool(seq_client, monkeypatc
         assert not t.is_alive()
         assert out["r"].status_code == 200, out["r"].text
         assert opened_by and all(c is held for c in opened_by)
+
+
+@pytest.mark.parametrize("path", ["/transcripts", "/genes/{ref}/transcripts"])
+def test_transcripts_give_up_with_503_when_the_shared_indexes_stay_busy(seq_client, monkeypatch,
+                                                                        path):
+    import time as _time
+    from services.seq_slots import pool
+    from settings import settings
+    client, _ = seq_client
+    ref = client.post("/transcripts", json=TP53).json()["genes"][0]["locus_ref"]
+    monkeypatch.setattr(settings, "SEQUENCES_RESOLVE_WORKERS", 1)
+    monkeypatch.setattr(settings, "SEQUENCES_PLAN_INDEX_WAIT_S", 0.3)
+    with pool.running():
+        with pool.index("download"):                    # a running download keeps the only one
+            t0 = _time.monotonic()
+            if "{ref}" in path:
+                r = client.get(path.format(ref=ref))
+            else:
+                r = client.post(path, json=TP53)
+            waited = _time.monotonic() - t0
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "plan_busy", r.text
+    assert r.headers["Retry-After"] == "5" and waited < 5
 
 
 def test_a_gene_over_the_span_limit_is_skipped_before_its_gff_is_read(seq_client, monkeypatch):

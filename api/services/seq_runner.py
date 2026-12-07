@@ -200,9 +200,8 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
     except Interrupted:
         charge, keep_key = False, True
         # Not the download's fault: give the attempt back and keep its place in the queue.
-        _drop_files(d)
-        write_status(rid, state="queued", attempts=attempts, done=0, error=None)
-        logger.info("download %s put back in the queue: the worker is stopping", rid)
+        if _requeue(rid, d, attempts):
+            logger.info("download %s put back in the queue: the worker is stopping", rid)
     except (SeqError, QueryError) as exc:
         code = getattr(exc, "code", "download_failed")
         _record_failure(rid, {"code": code, "message": str(exc),
@@ -212,10 +211,9 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
             # Whatever broke while the worker stops (a client closed under us, a pool shut down)
             # is the shutdown's doing, not the download's: queue it again.
             charge, keep_key = False, True
-            _drop_files(d)
-            write_status(rid, state="queued", attempts=attempts, done=0, error=None)
-            logger.info("download %s put back in the queue: the worker is stopping (%s: %s)",
-                        rid, type(exc).__name__, exc)
+            if _requeue(rid, d, attempts):
+                logger.info("download %s put back in the queue: the worker is stopping (%s: %s)",
+                            rid, type(exc).__name__, exc)
             return
         logger.exception("download %s failed", rid)
         # The cause stays in the log: the status is shown to whoever holds the download id.
@@ -232,9 +230,23 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
                 logger.exception("download %s: cannot record its runner time", rid)
 
 
+def _requeue(rid: str, d: Path, attempts: int) -> bool:
+    """Queue a download again that a stopping worker interrupted. Under the admission lock, like
+    DELETE: a cancel asked for until now wins (the download is removed, False), and a DELETE
+    after this finds it queued and removes it."""
+    with admission_lock():
+        if (d / "cancel").exists() or read_status(rid, _raw=True) is None:
+            shutil.rmtree(d, ignore_errors=True)
+            logger.info("download %s cancelled while its worker stopped", rid)
+            return False
+        _drop_files(d)
+        write_status(rid, state="queued", attempts=attempts, done=0, error=None)
+    return True
+
+
 def _drop_files(d: Path) -> None:
     for p in d.iterdir():
-        if p.name not in ("status.json", "request.json"):
+        if p.name not in ("status.json", "request.json", "cancel"):
             if p.is_dir():
                 shutil.rmtree(p, ignore_errors=True)
             else:
