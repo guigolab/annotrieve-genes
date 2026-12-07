@@ -29,6 +29,8 @@ open directly in the API. Steps of one sync, each logged to stderr:
 5. predict    The ``data_version`` of the inputs. Equal to the published one: nothing to build
               (outcome ``unchanged``; missing loci files of the current version are built).
 6. stage      ``build --no-publish``, ``loci`` and ``loci-ref`` into ``serve/v<data_version>/``.
+              A complete ``v<data_version>`` of an earlier week (back to an earlier catalogue)
+              is published again without a rebuild.
 7. publish    Check the three files agree, then switch ``serve/current`` once.
 8. cleanup    Shards missing for ``--remove-after`` weeks in a row (default 4) are deleted and
               their rows marked ``removed`` (the ordinal is kept). After a publish, version
@@ -438,21 +440,36 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         else:
             # 6. stage
             step("stage")
-            staged = out_dir / f"v{dv}"
-            if run("gene_corpus.serve_build", ["build", *w, "--no-publish"]) != 0:
-                raise SyncError("presence build failed")
-            if not (staged / "presence.sqlite").is_file():
-                raise SyncError(f"the build did not stage {staged.name} (manifest changed meanwhile?)")
-            if run("gene_corpus.serve_build", ["loci", *w, "--version-dir", str(staged)]) != 0:
-                raise SyncError("loci / loci-ref build failed")
+            target = out_dir / f"v{dv}"
+            # Back to an earlier catalogue (A -> B -> A): its version, usually the rollback one,
+            # is complete already. Rebuilding would first delete its loci files, and a failure
+            # would then remove the rollback version itself.
+            reuse = False
+            if target.is_dir():
+                try:
+                    check_version_dir(target)
+                    reuse = True
+                except BuildError:
+                    pass
+            if reuse:
+                report["reused_version"] = True
+                _log(f"{target.name} is built already (an earlier week): publishing it again")
+            else:
+                staged = target
+                if run("gene_corpus.serve_build", ["build", *w, "--no-publish"]) != 0:
+                    raise SyncError("presence build failed")
+                if not (staged / "presence.sqlite").is_file():
+                    raise SyncError(f"the build did not stage {staged.name} (manifest changed meanwhile?)")
+                if run("gene_corpus.serve_build", ["loci", *w, "--version-dir", str(staged)]) != 0:
+                    raise SyncError("loci / loci-ref build failed")
 
             # 7. publish
             step("publish")
             try:
-                meta = check_version_dir(staged)
+                meta = check_version_dir(target)
             except BuildError as exc:
                 raise SyncError(f"staged version refused: {exc}") from exc
-            switch_current(out_dir, staged)
+            switch_current(out_dir, target)
             staged = None
             report["outcome"] = "published"
             report["n_annotations"] = int(meta["n_annotations"])

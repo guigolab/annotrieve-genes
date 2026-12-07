@@ -350,7 +350,7 @@ One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`;
 3. **sidecars**: only the shards that need one, meaning those harvested in this run, those registered but not indexed (pending or failed, retried), and indexed ones whose sidecar file is missing or whose manifest row lacks its counts. Shards never change after harvest, so the others are not re-read. `sidecars` exits 3 when some shards failed (they stay out of the index and are listed); any other non-zero code (a crash, a worker killed for lack of memory, exit 4) fails the sync. After a manual `harvest --force`, run `sidecars` by hand.
 4. **absence**: per annotation, count the weeks in a row whose sync did not find it in the catalogue (a retry or a manual run in the same week does not count again).
 5. **predict**: compute the `data_version` of the inputs. If it equals the published one, the outcome is `unchanged` and nothing is built.
-6. **stage**: `build --no-publish`, `loci` and `loci-ref` into `serve/v<data_version>/`.
+6. **stage**: `build --no-publish`, `loci` and `loci-ref` into `serve/v<data_version>/`. When the catalogue goes back to an earlier week's state, its complete `v<data_version>` (usually the rollback version) is published again without a rebuild.
 7. **publish**: check that the three files agree, then switch `serve/current` once. The API picks up the change with no restart.
 8. **cleanup**:
    - Delete shards missing for 4 weeks in a row (`--remove-after`). The row stays as `removed`, so the same annotation coming back is harvested again under its old ordinal.

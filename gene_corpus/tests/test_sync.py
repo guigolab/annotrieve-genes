@@ -618,3 +618,27 @@ def test_a_cleanup_error_after_publish_is_a_warning_and_is_retried(env, monkeypa
     later, _ = run_sync(env, ["a0"])
     assert later["outcome"] == "published" and f"v{seen[0]}" in later["removed_versions"]
     assert "warnings" not in later
+
+
+def test_back_to_an_earlier_catalogue_republishes_its_version_without_a_rebuild(env):
+    work, _ = env
+    a, _ = run_sync(env, ["a0", "a1"])
+    run_sync(env, ["a0"])
+    loci = work / "serve" / f"v{a['data_version']}" / "loci.sqlite"
+    before = loci.stat().st_ino
+    back, fake = run_sync(env, ["a0", "a1"])
+    assert back["outcome"] == "published" and back["data_version"] == a["data_version"]
+    assert back.get("reused_version") is True
+    assert "build" not in fake.calls and "loci" not in fake.calls
+    assert current(work) == f"v{a['data_version']}" and loci.stat().st_ino == before
+    assert served_ids(work) == {"a0", "a1"}
+
+
+def test_a_failing_build_cannot_remove_the_rollback_version(env):
+    work, _ = env
+    a, _ = run_sync(env, ["a0", "a1"])
+    run_sync(env, ["a0"])
+    rollback = work / "serve" / f"v{a['data_version']}"
+    back, _ = run_sync(env, ["a0", "a1"], Fake(work, fail="build"))   # a build would fail
+    assert back["outcome"] == "published" and rollback.is_dir()
+    assert current(work) == rollback.name
