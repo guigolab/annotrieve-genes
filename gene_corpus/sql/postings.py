@@ -114,6 +114,20 @@ def iter_postings(blob: bytes) -> Iterator[int]:
         raise ValueError(f"unknown posting tag {tag:#x}")
 
 
+def postings_contain(blob: bytes, ord_: int) -> bool:
+    """True when ordinal ``ord_`` is in the blob, without decoding it: one byte of a bitset, or
+    a varint list read up to ``ord_``."""
+    if not blob or ord_ < 0:
+        return False
+    if blob[0] == TAG_BITSET:
+        i = 1 + (ord_ >> 3)
+        return i < len(blob) and bool(blob[i] >> (ord_ & 7) & 1)
+    for o in iter_postings(blob):
+        if o >= ord_:
+            return o == ord_
+    return False
+
+
 def decode_bitset(blob: bytes) -> int:
     """Return the postings as a Python-int bitset (bit ``o`` set = ordinal ``o``)."""
     if not blob:

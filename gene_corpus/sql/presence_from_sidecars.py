@@ -47,7 +47,7 @@ from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 
-from gene_corpus.sql.postings import decode_postings, encode_postings
+from gene_corpus.sql.postings import encode_postings, postings_contain
 from gene_corpus.sql.serve_presence import (
     SCHEMA_VERSION,
     BuildError,
@@ -382,7 +382,7 @@ def _verify(out: sqlite3.Connection, named: list[tuple], paths: dict[int, Path],
             if row is None:
                 raise BuildError(f"verification: name {name!r} of {r[1]} missing")
             blob = row[0] if kind == "s" else row[1]
-            if not blob or ord_ not in decode_postings(blob):
+            if not postings_contain(blob, ord_):
                 raise BuildError(f"verification: {name!r} ({kind}) lacks ordinal {ord_} ({r[1]})")
             pairs += 1
     log(f"verified {len(picks)} annotations, {pairs:,} name rows")

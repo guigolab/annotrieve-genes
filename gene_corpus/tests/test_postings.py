@@ -72,3 +72,18 @@ def test_publish_version_switches_the_current_link(tmp_path):
         assert (out / "current").resolve().name == f"v{version}"
         assert json.loads((out / f"v{version}" / "build_report.json").read_text())["data_version"] == version
     assert (out / "vaaa" / "presence.sqlite").is_file()          # older versions stay in place
+
+
+def test_postings_contain_matches_decode_for_both_encodings():
+    import random
+
+    from gene_corpus.sql.postings import TAG_BITSET, TAG_VARINT, decode_postings, postings_contain
+    rnd = random.Random(7)
+    for n, max_ord in ((3, 5000), (40, 5000), (4000, 5000), (1, 0), (8, 7)):
+        ords = sorted(rnd.sample(range(max_ord + 1), n))
+        blob = encode_postings(ords, max_ord)
+        assert blob[0] in (TAG_BITSET, TAG_VARINT)
+        have = set(decode_postings(blob))
+        for o in range(-2, max_ord + 20):
+            assert postings_contain(blob, o) == (o in have), (n, max_ord, o)
+    assert not postings_contain(b"", 0)
