@@ -1,8 +1,10 @@
 """
 Harvest one GFF into a per-annotation SQLite shard.
 
-Open-locus window: flush when W >= MEMORY_FLUSH_UNITS and seqid changes,
-plus always at EOF. No mid-seqid flush.
+Open-locus window W (open genes + transcript keys + xref pairs). Once W >= MEMORY_FLUSH_UNITS:
+everything is written when the seqid changes, and inside a seqid the leading open genes that
+end before the current line's start (in a start-sorted GFF no later child can sit inside
+them). Everything left is written at EOF.
 
 Writes ``per_gff/{annotation_id}/genes.sqlite``
 (gene + gene_xref + tier_a_counts + meta).
@@ -199,6 +201,7 @@ def harvest_annotation(
     last_start: int | None = None
     n_xref_pairs = 0
     peak_w = 0
+    mid_flushes = 0
     warned_backwards = False
 
     next_local_id = 0
@@ -302,6 +305,24 @@ def harvest_annotation(
             transcript_to_gene.clear()
             _commit_pending()
 
+        def flush_finished(seqid: str, start: int) -> None:
+            """Over budget inside one seqid: write the leading open loci that no later line can
+            attach to (another seqid, or ending before ``start`` in a start-sorted GFF).
+            Only a prefix, so local_ids keep the gene-line order of an EOF flush."""
+            nonlocal open_loci, peak_w, mid_flushes
+            k = 0
+            for loc in open_loci:
+                if loc.seqid == seqid and loc.end >= start:
+                    break
+                k += 1
+            if not k:
+                return
+            peak_w = max(peak_w, window_w())
+            for loc in open_loci[:k]:
+                flush_locus(loc)
+            del open_loci[:k]
+            mid_flushes += 1
+
         def add_xrefs(
             locus: _Locus,
             ftype: str,
@@ -347,6 +368,9 @@ def harvest_annotation(
                     peak_w = window_w()
                 last_start = None
             current_seqid = line.seqid
+
+            if open_loci and window_w() >= memory_flush_units:
+                flush_finished(line.seqid, line.start)
 
             if (
                 last_start is not None
@@ -437,7 +461,7 @@ def harvest_annotation(
         if peak_w >= memory_flush_units:
             print(
                 f"harvest warn {job.annotation_id}: peak open-window W={peak_w} "
-                f">= {memory_flush_units}",
+                f">= {memory_flush_units} ({mid_flushes} flush(es) inside a seqid)",
                 file=sys.stderr,
             )
 

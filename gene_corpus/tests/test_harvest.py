@@ -462,3 +462,44 @@ chr1\t.\tgene\t1\t100\t.\t+\t.\tID=gene:ENSG1;gene_id=ENSG1;Name=foo;description
         assert "insdc_protein" not in tier_a
         assert "refseq_mrna" not in tier_a
         conn.close()
+
+
+def _nested_gff() -> str:
+    """One seqid: plain genes, a long gene with genes nested inside it, and a child of the long
+    gene that comes after the nested ones."""
+    lines = ["##gff-version 3"]
+    for i in range(30):
+        s = 1 + i * 1000
+        e = s + (25_000 if i == 5 else 500)
+        lines.append(f"chr1\t.\tgene\t{s}\t{e}\t.\t+\t.\tID=g{i};Name=S{i};Dbxref=GeneID:{i}")
+        lines.append(f"chr1\t.\tmRNA\t{s}\t{s + 400}\t.\t+\t.\tID=t{i};Parent=g{i}")
+        lines.append(f"chr1\t.\tCDS\t{s + 10}\t{s + 300}\t.\t+\t0\tID=c{i};Parent=t{i};"
+                     f"Ontology_term=GO:{i:07d}")
+        if i == 20:   # inside g5's span, after 15 nested genes
+            lines.append(f"chr1\t.\tCDS\t{s + 50}\t{s + 60}\t.\t+\t0\tID=late;Parent=t5;"
+                         "Ontology_term=GO:7777777")
+    lines.append("chr2\t.\tgene\t1\t100\t.\t+\t.\tID=g99;Name=S99")
+    return "\n".join(lines) + "\n"
+
+
+def _rows(shard: Path):
+    c = sqlite3.connect(str(shard))
+    try:
+        return [list(c.execute(f"SELECT * FROM {t} ORDER BY 1, 2, 3"))
+                for t in ("gene", "gene_xref", "tier_a_counts")]
+    finally:
+        c.close()
+
+
+def test_flush_inside_a_seqid_gives_identical_shard(tmp_path, capsys) -> None:
+    gff = tmp_path / "t.gff"
+    gff.write_text(_nested_gff())
+    ref_root, small_root = tmp_path / "ref", tmp_path / "small"
+    harvest_annotation(_job(gff), per_gff_root=ref_root)
+    harvest_annotation(_job(gff), per_gff_root=small_root, memory_flush_units=1)
+    import re
+    m = re.search(r"\((\d+) flush\(es\) inside a seqid\)", capsys.readouterr().err)
+    assert m and int(m.group(1)) > 1
+    ref = _rows(shard_sqlite_path(ref_root, "test1"))
+    assert _rows(shard_sqlite_path(small_root, "test1")) == ref
+    assert ("go", "GO:7777777") in {(r[1], r[2]) for r in ref[1]}   # g5 stayed open for it

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
+import resource
 import sqlite3
 import sys
-from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from collections import Counter, deque
+from multiprocessing.connection import wait
 from pathlib import Path
 
 from gene_corpus.catalog import DEFAULT_API_BASE, AnnotationJob, load_report_rows
@@ -74,6 +76,62 @@ def process_one(
         return n_pairs, ann_id, True
     n_pairs, ann_id = _harvest_one(job, per_gff_root, memory_flush_units)
     return n_pairs, ann_id, False
+
+
+# Address-space cap of each harvest child (RLIMIT_AS): a GFF that needs more fails alone with
+# MemoryError instead of pushing the container into the OOM killer. Typical peak: ~250 MB RSS,
+# ~350 MB address space.
+DEFAULT_MAX_MEMORY_MB = 1200
+
+
+def _child(conn, job: AnnotationJob, per_gff_root: str, force: bool,
+           memory_flush_units: int | None, max_memory_mb: int) -> None:
+    """Runs in a fresh process per GFF; sends ``("ok", result)`` or ``("err", message)``."""
+    try:
+        if max_memory_mb:
+            cap = max_memory_mb * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+        msg = ("ok", process_one(job, per_gff_root, force=force,
+                                 memory_flush_units=memory_flush_units))
+    except BaseException as exc:  # noqa: BLE001 - reported by the parent
+        msg = ("err", f"{type(exc).__name__}: {exc}")
+    try:
+        conn.send(msg)
+    finally:
+        conn.close()
+
+
+def run_jobs(jobs: list[AnnotationJob], per_gff_root: str, *, workers: int, force: bool,
+             memory_flush_units: int | None, max_memory_mb: int):
+    """Harvest each job in its own child process, ``workers`` at a time. Yields
+    ``(job, result, error)``: ``result`` is ``process_one``'s tuple, or ``error`` a message (also
+    when the child died without answering, e.g. killed)."""
+    ctx = multiprocessing.get_context("fork")
+    todo = deque(jobs)
+    running: dict = {}                       # sentinel -> (process, connection, job)
+    while todo or running:
+        while todo and len(running) < workers:
+            job = todo.popleft()
+            recv, send = ctx.Pipe(duplex=False)
+            proc = ctx.Process(target=_child, args=(send, job, per_gff_root, force,
+                                                    memory_flush_units, max_memory_mb))
+            proc.start()
+            send.close()
+            running[proc.sentinel] = (proc, recv, job)
+        for sentinel in wait(list(running)):
+            proc, recv, job = running.pop(sentinel)
+            try:
+                msg = recv.recv() if recv.poll() else None
+            except (EOFError, OSError):
+                msg = None
+            recv.close()
+            proc.join()
+            if msg is None:
+                yield job, None, f"harvest process died (exit code {proc.exitcode})"
+            elif msg[0] == "ok":
+                yield job, msg[1], None
+            else:
+                yield job, None, msg[1]
 
 
 def _write_jobs_jsonl(path: Path, jobs: list[AnnotationJob]) -> None:
@@ -158,6 +216,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--max-memory-mb",
+        type=int,
+        default=DEFAULT_MAX_MEMORY_MB,
+        help=(f"address-space cap of each GFF's harvest process (default "
+              f"{DEFAULT_MAX_MEMORY_MB}; 0 = no cap). A GFF over it fails alone."),
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="re-harvest even when genes.sqlite already exists",
@@ -240,6 +305,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     prepared = [prepare_job(job) for job in jobs]
+    # A report row listed twice would run twice, in parallel with --workers 2, on one shard file.
+    by_id = {}
+    for job in prepared:
+        by_id.setdefault(job.annotation_id, job)
+    if len(by_id) < len(prepared):
+        print(f"warning: {len(prepared) - len(by_id)} duplicate report row(s) ignored "
+              "(first row of each annotation_id kept)", file=sys.stderr)
+        prepared = list(by_id.values())
     work_dir: Path = args.work_dir
     work_dir.mkdir(parents=True, exist_ok=True)
     per_gff_root = work_dir / "per_gff"
@@ -270,58 +343,23 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
-    if args.workers == 1:
-        for job in prepared:
-            try:
-                n_pairs, ann_id, skipped = process_one(
-                    job, str(per_gff_root), force=force,
-                    memory_flush_units=args.memory_flush_units,
-                )
-                if skipped:
-                    skipped_existing += 1
-                else:
-                    harvested += 1
-                if n_pairs == 0:
-                    print(
-                        f"harvest empty {ann_id}: 0 xref pairs",
-                        file=sys.stderr,
-                    )
-            except Exception as exc:  # noqa: BLE001
-                errors += 1
-                print(
-                    f"harvest fail {job.annotation_id}: {type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                )
-            _on_complete()
-    else:
-        with ProcessPoolExecutor(max_workers=args.workers) as pool:
-            futures = {
-                pool.submit(
-                    process_one, job, str(per_gff_root), force=force,
-                    memory_flush_units=args.memory_flush_units,
-                ): job
-                for job in prepared
-            }
-            for fut in as_completed(futures):
-                job = futures[fut]
-                try:
-                    n_pairs, ann_id, skipped = fut.result()
-                    if skipped:
-                        skipped_existing += 1
-                    else:
-                        harvested += 1
-                    if n_pairs == 0:
-                        print(
-                            f"harvest empty {ann_id}: 0 xref pairs",
-                            file=sys.stderr,
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    errors += 1
-                    print(
-                        f"harvest fail {job.annotation_id}: {type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                    )
-                _on_complete()
+    # Each GFF in its own process: memory is returned after every annotation, and one that
+    # blows the cap (or crashes) fails alone.
+    for job, result, error in run_jobs(prepared, str(per_gff_root), workers=args.workers,
+                                       force=force, memory_flush_units=args.memory_flush_units,
+                                       max_memory_mb=args.max_memory_mb):
+        if error is not None:
+            errors += 1
+            print(f"harvest fail {job.annotation_id}: {error}", file=sys.stderr)
+        else:
+            n_pairs, ann_id, skipped = result
+            if skipped:
+                skipped_existing += 1
+            else:
+                harvested += 1
+            if n_pairs == 0:
+                print(f"harvest empty {ann_id}: 0 xref pairs", file=sys.stderr)
+        _on_complete()
 
     print(
         f"harvested: ok={harvested} skipped_existing={skipped_existing} "
