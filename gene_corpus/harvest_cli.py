@@ -208,12 +208,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if annotation_ids:
         got = {r.annotation_id for r in rows}
-        missing = set(annotation_ids) - got
+        missing = sorted(set(annotation_ids) - got)
         if missing:
-            print(
-                f"annotation-id not in report: {sorted(missing)}",
-                file=sys.stderr,
-            )
+            # Annotrieve changed since the caller read its report, or its source filter disagrees:
+            # skip those, harvest the rest (the weekly sync tries the missing ones again).
+            shown = ", ".join(missing[:20]) + (" ..." if len(missing) > 20 else "")
+            print(f"warning: {len(missing)} annotation-id(s) not in the report, skipped: {shown}",
+                  file=sys.stderr)
+        if not rows:
+            print("none of the requested annotation-ids is in the report", file=sys.stderr)
             return 1
         print(f"filtered to {len(rows)} annotation_id(s)", file=sys.stderr)
 
