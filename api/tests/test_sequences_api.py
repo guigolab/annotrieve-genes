@@ -1103,3 +1103,34 @@ def test_delete_and_claim_are_decided_one_at_a_time(seq_client, monkeypatch):
     assert out["c"] is not None and deleted["r"].status_code == 204
     st = read_status(rid, _raw=True)
     assert st["state"] == "running" and (seq_runner.result_dir(rid) / "cancel").exists()
+
+
+@pytest.mark.parametrize("path", ["/transcripts", "/downloads?dry_run=true"])
+def test_plan_requests_read_through_the_shared_index_pool(seq_client, monkeypatch, path):
+    """The GFF reads of a request handler borrow the open indexes of the running downloads: none
+    of their own, and they wait while all of them are in use."""
+    import threading
+    from helpers.tabix_fetch import TabixCache
+    from services.seq_slots import pool
+    from settings import settings
+    client, _ = seq_client
+    monkeypatch.setattr(settings, "SEQUENCES_RESOLVE_WORKERS", 1)
+    opened_by = []
+    real_open = TabixCache._open
+
+    def spy(self, *a, **kw):
+        opened_by.append(self)
+        return real_open(self, *a, **kw)
+
+    monkeypatch.setattr(TabixCache, "_open", spy)
+    out = {}
+    with pool.running():
+        with pool.index("download") as held:
+            t = threading.Thread(target=lambda: out.setdefault("r", client.post(path, json=TP53)))
+            t.start()
+            t.join(0.5)
+            assert t.is_alive()                         # waiting for the only index
+        t.join(30)
+        assert not t.is_alive()
+        assert out["r"].status_code == 200, out["r"].text
+        assert opened_by and all(c is held for c in opened_by)

@@ -24,9 +24,9 @@ from helpers.cursor import QueryError
 from helpers.errors import error_detail, http_for_query_error
 from helpers.ncbi_eutils import NcbiError, get_ncbi_client, key_id
 from services import seq_keys
-from services.seq_export import PlanCount, count_plan, count_sequences, run_export
+from services.seq_export import PlanCount, count_plan, count_sequences, plan_resolver, run_export
 from services.seq_request import SeqRequest, parse_request
-from services.seq_resolve import GeneResolver, SeqError
+from services.seq_resolve import SeqError
 from services.seq_results import (
     SERVER,
     USER_KEY,
@@ -429,9 +429,16 @@ def _build_plan(req: SeqRequest, src: Source, *, cap: int) -> dict:
         raise HTTPException(status_code=413, detail=error_detail(
             "plan_too_large", f"this covers at most {cap} genes; narrow the request",
             n_genes_at_least=counted.n_genes, max_genes=cap))
-    resolver = GeneResolver(req.action.value, req.rule, req.buffer_bp)
     genes, loci_out = [], []
-    for ref, gene, reason in _plan_items(src, resolver):
+    with plan_resolver(req) as resolver:
+        _plan_genes(src, resolver, genes, loci_out)
+    return {"data_version": src.data_version, "action": req.action.value,
+            "n_genes": len(genes), "n_skipped": sum(g["status"] == "skipped" for g in genes),
+            "genes": genes, "loci": loci_out}
+
+
+def _plan_genes(src: Source, resolver, genes: list, loci_out: list) -> None:
+    for ref, gene, reason in src.items():
         if gene is None:
             genes.append({"locus_ref": ref, "status": "skipped", "reason": reason,
                           "message": reason.replace("_", " "), "transcripts": []})
@@ -451,9 +458,6 @@ def _build_plan(req: SeqRequest, src: Source, *, cap: int) -> dict:
                              "selected": c.transcript_id in chosen, **c.metrics()}
                             for c in res.candidates]})
         loci_out += [{"locus_ref": ref, "transcript_id": t} for t in sorted(chosen)]
-    return {"data_version": src.data_version, "action": req.action.value,
-            "n_genes": len(genes), "n_skipped": sum(g["status"] == "skipped" for g in genes),
-            "genes": genes, "loci": loci_out}
 
 
 @router.post("/transcripts", response_model=TranscriptPlan,
@@ -501,14 +505,6 @@ def get_gene_transcripts(
     if gene["status"] == "skipped" and gene["reason"] in ("annotation_not_found", "locus_not_found"):
         raise HTTPException(status_code=404, detail=error_detail(gene["reason"], gene["message"]))
     return gene
-
-
-def _plan_items(src: Source, resolver: GeneResolver):
-    """The source's genes; releases the resolver's open GFF files when the loop ends."""
-    try:
-        yield from src.items()
-    finally:
-        resolver.close()
 
 
 def _count_cap(src: Source, cap: int):

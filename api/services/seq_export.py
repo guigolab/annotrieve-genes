@@ -17,8 +17,9 @@ import shutil
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -262,17 +263,46 @@ class PlanCount:
     complete: bool
 
 
+class PooledResolver:
+    """``GeneResolver`` for the request handlers (the sequence count of ``POST /downloads``,
+    ``/transcripts``): each gene borrows an open index from the pool shared with the running
+    downloads (``seq_slots``), so these requests open no indexes of their own. Get one from
+    ``plan_resolver``."""
+
+    def __init__(self, req: SeqRequest) -> None:
+        self.inner = GeneResolver(req.action.value, req.rule, req.buffer_bp, trim_on_evict=False)
+        self._own = self.inner.tabix          # never opens anything: the borrowed one is used
+
+    def resolve(self, gene: Gene) -> Resolved:
+        with shared.index(("plan", id(self))) as tabix:
+            self.inner.tabix = tabix
+            try:
+                return self.inner.resolve(gene)
+            finally:
+                self.inner.tabix = self._own
+
+
+@contextmanager
+def plan_resolver(req: SeqRequest) -> Iterator[PooledResolver]:
+    with shared.running():
+        resolver = PooledResolver(req)
+        try:
+            yield resolver
+        finally:
+            resolver.inner.close()
+            release_memory()
+
+
 def count_plan(req: SeqRequest, items: Iterable[Item], limit: int) -> PlanCount:
     """
     Sequences the request would give and genes it would skip (with the reason), from the GFF
     slices only (no network). Stops once the sequence count is above ``limit``. A gene that cannot
     be resolved gives none and is counted as skipped, as the export does later.
     """
-    resolver = GeneResolver(req.action.value, req.rule, req.buffer_bp)
     total = skipped = 0
     reasons: Counter = Counter()
     complete = True
-    try:
+    with plan_resolver(req) as resolver:
         for _ref, gene, reason in items:
             if gene is None:
                 skipped += 1
@@ -287,8 +317,6 @@ def count_plan(req: SeqRequest, items: Iterable[Item], limit: int) -> PlanCount:
             else:
                 skipped += 1
                 reasons[res.reason or "unresolved"] += 1
-    finally:
-        resolver.close()
     return PlanCount(total, skipped, dict(reasons), complete)
 
 

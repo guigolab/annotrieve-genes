@@ -105,15 +105,18 @@ class Settings:
     # request stays short; the runner still refuses a job that goes over SEQUENCES_MAX_SEQUENCES.
     SEQUENCES_PRECOUNT_MAX_GENES: int = _env_int("SEQUENCES_PRECOUNT_MAX_GENES", 1000)
     SEQUENCES_PLAN_MAX_GENES: int = _env_int("SEQUENCES_PLAN_MAX_GENES", 200)
-    # Concurrent GFF-reading requests (/transcripts, the sequence count of POST /downloads) per worker.
+    # Concurrent GFF-reading requests (/transcripts, the sequence count of POST /downloads) per
+    # worker. Their open indexes come from the RESOLVE_WORKERS pool below, not on top of it.
     SEQUENCES_PLAN_MAX_INFLIGHT: int = _env_int("SEQUENCES_PLAN_MAX_INFLIGHT", 3)
     # A batch ends at this many genes or this many base pairs of genes, whichever comes first
     # (a download holds two batches of fetched sequence).
     SEQUENCES_BATCH_GENES: int = _env_int("SEQUENCES_BATCH_GENES", 50)
     SEQUENCES_BATCH_BP: int = _env_int("SEQUENCES_BATCH_BP", 8_000_000)
-    # Shared by ALL running downloads: GFF resolving (one open index each, up to
-    # SEQUENCES_MAX_INDEX_MB) and gffread children (up to GFFREAD_MAX_DATA_MB each). Worst case in
-    # RAM, about RESOLVE_WORKERS * 256 MB + GFFREAD_WORKERS * 128 MB (about 1.3 GB with the defaults).
+    # Per gunicorn worker, shared by ALL running downloads and the GFF-reading requests
+    # (/transcripts, the sequence count of POST /downloads): GFF resolving (one open index each,
+    # up to SEQUENCES_MAX_INDEX_MB). Shared by the downloads: gffread children (up to
+    # GFFREAD_MAX_DATA_MB each). Worst case in RAM, about RESOLVE_WORKERS * 256 MB per worker +
+    # GFFREAD_WORKERS * 128 MB (about 1.3 GB in the worker running downloads, 0.8 GB in the other).
     SEQUENCES_RESOLVE_WORKERS: int = _env_int("SEQUENCES_RESOLVE_WORKERS", 3)
     SEQUENCES_GFFREAD_WORKERS: int = _env_int("SEQUENCES_GFFREAD_WORKERS", 4)
     # Downloads (requests, status, gzipped FASTA, quota ledger) live here, shared by all workers.
