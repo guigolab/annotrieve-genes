@@ -62,3 +62,59 @@ def test_recheck_interval_skips_filesystem(presence_client, ram, monkeypatch):  
     monkeypatch.setattr(presence_mod, "presence_db_path",
                         lambda: (_ for _ in ()).throw(AssertionError("stat called")))
     assert presence_mod.presence_reader() is r1
+
+
+def _switch(root, name):
+    """Publish a copy of v1 as ``name`` and point ``current`` at it."""
+    (root / name).mkdir()
+    shutil.copyfile(root / "v1" / "presence.sqlite", root / name / "presence.sqlite")
+    (root / "current").unlink()
+    (root / "current").symlink_to(name)
+
+
+def test_an_older_copy_goes_once_the_new_one_has_served_a_while(presence_client, ram,  # noqa: F811
+                                                                 monkeypatch):
+    import time
+    _, root = presence_client
+    presence_mod.presence_reader()
+    _switch(root, "v2")
+    assert presence_mod.presence_reader().db_path == ram / "v2" / "presence.sqlite"
+    assert sorted(d.name for d in ram.iterdir() if d.is_dir()) == ["v1", "v2"]  # grace period
+    old = time.time() - presence_mod.RAM_GRACE_S - 1
+    os.utime(ram / "v2", (old, old))
+    monkeypatch.setattr(presence_mod, "_RAM_PRUNED", 0.0)
+    presence_mod.refresh_data_version()
+    assert sorted(d.name for d in ram.iterdir() if d.is_dir()) == ["v2"]
+
+
+def test_a_third_version_never_needs_room_for_three_copies(presence_client, ram,  # noqa: F811
+                                                           monkeypatch):
+    _, root = presence_client
+    presence_mod.presence_reader()
+    _switch(root, "v2")
+    presence_mod.presence_reader()
+    size = (root / "v1" / "presence.sqlite").stat().st_size
+    seen = []
+    real = shutil.disk_usage
+
+    def usage(p):
+        seen.append(sorted(d.name for d in ram.iterdir() if d.is_dir()))
+        return real(p)
+
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    _switch(root, "v3")
+    assert presence_mod.presence_reader().db_path == ram / "v3" / "presence.sqlite"
+    assert seen == [["v2"]] and size > 0           # v1 was gone before the space was checked
+
+
+def test_a_failed_copy_is_tried_again_later(presence_client, ram, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: shutil._ntuple_diskusage(10, 10, 0))
+    assert presence_mod.presence_reader().db_path == presence_mod.presence_reader().path
+    monkeypatch.undo()
+    monkeypatch.setattr(settings_mod.settings, "PRESENCE_RAM_DIR", str(ram))
+    presence_mod.close_presence()
+    assert presence_mod.presence_reader().db_path == presence_mod.presence_reader().path  # not yet
+    for k in presence_mod._RAM_FAILED:
+        presence_mod._RAM_FAILED[k] -= presence_mod.RAM_RETRY_S + 1
+    presence_mod.close_presence()
+    assert presence_mod.presence_reader().db_path == ram / "v1" / "presence.sqlite"

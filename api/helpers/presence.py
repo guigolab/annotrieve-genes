@@ -20,7 +20,10 @@ PRESENCE_FILE = "presence.sqlite"
 _LOCAL = threading.local()
 _SOFT_HEAP_LIMIT = 64 * 1024 * 1024
 _LOG = logging.getLogger(__name__)
-_RAM_FAILED: set[Path] = set()  # versions that could not be copied to RAM: do not retry per request
+_RAM_FAILED: dict[Path, float] = {}  # version -> monotonic time its RAM copy failed (retried later)
+RAM_RETRY_S = 600.0     # a version that could not be copied is read from disk this long, then retried
+RAM_GRACE_S = 60.0      # an older copy is removed once the current one has been in RAM this long
+_RAM_PRUNED = 0.0       # monotonic time of the last delayed clean-up
 _RAM_LOCK = threading.Lock()
 _LAST_VERSION: str | None = None  # data version of the most recently opened index
 
@@ -84,6 +87,7 @@ def refresh_data_version() -> None:
             return
         if version:
             _LAST_VERSION = version
+        prune_ram_copies(resolved.parent.name)
     finally:
         _VERSION_LOCK.release()
 
@@ -111,12 +115,51 @@ def _same_file(a: os.stat_result, b: os.stat_result) -> bool:
     return a.st_size == b.st_size and a.st_mtime_ns == b.st_mtime_ns
 
 
-def _prune_ram_dir(ram: Path, keep: str) -> None:
-    """Keep the version in use and the newest other one (a worker may still be switching)."""
-    others = sorted((d for d in ram.iterdir() if d.is_dir() and d.name != keep),
+def _prune_ram_dir(ram: Path, keep: str, *, grace_s: float = RAM_GRACE_S) -> list[str]:
+    """Remove the copies of other versions; call it holding ``<ram>/.lock``.
+
+    While ``keep`` is newer than ``grace_s`` (or not copied yet), the newest other copy stays: a
+    request that resolved the previous version just before the switch may still open it. A copy
+    that is removed while a connection has it open stays readable to that connection (its pages
+    are freed when it closes). Returns the names removed.
+    """
+    try:
+        keep_age = time.time() - (ram / keep).stat().st_mtime
+    except OSError:
+        keep_age = 0.0
+    others = sorted((d for d in ram.iterdir()
+                     if d.is_dir() and d.name != keep and not d.name.startswith(".")),
                     key=lambda d: d.stat().st_mtime, reverse=True)
-    for d in others[1:]:
+    gone = others if keep_age >= grace_s else others[1:]
+    for d in gone:
         shutil.rmtree(d, ignore_errors=True)
+    return [d.name for d in gone]
+
+
+def prune_ram_copies(version_dir_name: str) -> None:
+    """Delayed clean-up: drop older copies once ``version_dir_name`` has served for a while.
+
+    Called from the periodic version refresh (every worker, every few seconds); does the work at
+    most every ``RAM_GRACE_S / 2`` and never waits for the lock (a copy may be running).
+    """
+    global _RAM_PRUNED
+    ram = presence_ram_dir()
+    if ram is None or time.monotonic() - _RAM_PRUNED < RAM_GRACE_S / 2:
+        return
+    _RAM_PRUNED = time.monotonic()
+    if not (ram / version_dir_name / PRESENCE_FILE).is_file():
+        return
+    try:
+        with open(ram / ".lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return
+            gone = _prune_ram_dir(ram, version_dir_name)
+        if gone:
+            _LOG.info("presence RAM copies removed: %s", ", ".join(gone))
+    except OSError as exc:
+        _LOG.warning("presence RAM clean-up failed: %s", exc)
 
 
 def ram_copy_path(resolved: Path) -> Path | None:
@@ -128,7 +171,10 @@ def ram_copy_path(resolved: Path) -> Path | None:
     larger than PRESENCE_RAM_MAX_MB, the tmpfs is too small, or the copy fails.
     """
     ram = presence_ram_dir()
-    if ram is None or resolved in _RAM_FAILED:
+    if ram is None:
+        return None
+    failed_at = _RAM_FAILED.get(resolved)
+    if failed_at is not None and time.monotonic() - failed_at < RAM_RETRY_S:
         return None
     target = ram / resolved.parent.name / PRESENCE_FILE
     try:
@@ -143,6 +189,8 @@ def ram_copy_path(resolved: Path) -> Path | None:
             fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file closes
             if target.is_file() and _same_file(src, target.stat()):
                 return target  # another worker copied it while we waited
+            # Older copies first: the free-space check must not count copies nobody needs.
+            _prune_ram_dir(ram, target.parent.name)
             if shutil.disk_usage(ram).free < src.st_size + 16 * 1024 * 1024:
                 raise OSError(f"not enough free space in {ram} for {src.st_size} bytes")
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -155,13 +203,12 @@ def ram_copy_path(resolved: Path) -> Path | None:
                 os.replace(tmp, target)
             finally:
                 tmp.unlink(missing_ok=True)
-            _prune_ram_dir(ram, target.parent.name)
         _LOG.info("presence index %s copied to RAM (%s, %.0f MB)", resolved.parent.name, target,
                   src.st_size / 1e6)
         return target
     except OSError as exc:
         with _RAM_LOCK:
-            _RAM_FAILED.add(resolved)
+            _RAM_FAILED[resolved] = time.monotonic()
         _LOG.warning("presence index stays on disk (%s): %s", resolved, exc)
         return None
 
