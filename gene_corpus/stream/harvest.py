@@ -207,6 +207,8 @@ def harvest_annotation(
     next_local_id = 0
     pending_genes: list[GeneRow] = []
     pending_xrefs: list[XrefRow] = []
+    pending_keys: set[tuple] = set()       # gene keys of pending_genes (duplicate check)
+    n_duplicates = 0
     flushes_since_commit = 0
 
     shard_folder = shard_dir(per_gff_root, job.annotation_id)
@@ -235,10 +237,11 @@ def harvest_annotation(
                 conn.commit()
                 pending_genes.clear()
                 pending_xrefs.clear()
+                pending_keys.clear()
             flushes_since_commit = 0
 
-        def flush_locus(locus: _Locus, *, cleanup: bool = True) -> None:
-            nonlocal n_xref_pairs, next_local_id, flushes_since_commit
+        def write_locus(locus: _Locus) -> None:
+            nonlocal next_local_id
             local_id = next_local_id
             next_local_id += 1
             prose, prose_kind = finalize_prose(
@@ -265,12 +268,29 @@ def harvest_annotation(
                 pending_xrefs.append(
                     (local_id, ns, acc, None, origin, via_level)
                 )
-            n_xref_pairs -= len(locus.xrefs)
-            if n_xref_pairs < 0:
-                n_xref_pairs = 0
-            flushes_since_commit += 1
-            if flushes_since_commit >= _COMMIT_EVERY:
-                _commit_pending()
+            pending_keys.add((locus.source_gene_id, locus.seqid, locus.start, locus.end,
+                              locus.strand))
+
+        def is_duplicate(locus: _Locus) -> bool:
+            """Same (ID, seqid, start, end, strand) as a gene already written: a repeated line
+            (UNIQUE in the shard). The first one is kept."""
+            key = (locus.source_gene_id, locus.seqid, locus.start, locus.end, locus.strand)
+            if key in pending_keys:
+                return True
+            return conn.execute(
+                "SELECT 1 FROM gene WHERE source_gene_id = ? AND seqid = ? AND start = ? "
+                "AND end = ? AND strand = ?", key).fetchone() is not None
+
+        def flush_locus(locus: _Locus, *, cleanup: bool = True) -> None:
+            nonlocal n_xref_pairs, flushes_since_commit, n_duplicates
+            n_xref_pairs = max(0, n_xref_pairs - len(locus.xrefs))
+            if is_duplicate(locus):
+                n_duplicates += 1
+            else:
+                write_locus(locus)
+                flushes_since_commit += 1
+                if flushes_since_commit >= _COMMIT_EVERY:
+                    _commit_pending()
 
             if not cleanup:
                 return
@@ -465,12 +485,16 @@ def harvest_annotation(
                 file=sys.stderr,
             )
 
+        if n_duplicates:
+            print(f"harvest warn {job.annotation_id}: {n_duplicates} repeated gene line(s) "
+                  "skipped (same ID, seqid, start, end, strand; the first is kept)",
+                  file=sys.stderr)
         n_pairs = finalize_shard(
             conn,
             tmp_path=tmp_path,
             final_path=final_path,
             tier_a_namespaces=TIER_A,
-            meta=_shard_meta_from_job(job),
+            meta={**_shard_meta_from_job(job), "n_duplicate_genes": str(n_duplicates)},
         )
         # finalize_shard closed the connection and replaced tmp → final.
         conn = None

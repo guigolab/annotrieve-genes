@@ -503,3 +503,29 @@ def test_flush_inside_a_seqid_gives_identical_shard(tmp_path, capsys) -> None:
     ref = _rows(shard_sqlite_path(ref_root, "test1"))
     assert _rows(shard_sqlite_path(small_root, "test1")) == ref
     assert ("go", "GO:7777777") in {(r[1], r[2]) for r in ref[1]}   # g5 stayed open for it
+
+
+def test_a_repeated_gene_line_is_skipped_and_counted(tmp_path, capsys) -> None:
+    from gene_corpus.sql.per_gff import read_shard_meta
+    lines = ["##gff-version 3",
+             "chr1\t.\tgene\t1\t100\t.\t+\t.\tID=g1;Name=first",
+             "chr1\t.\tCDS\t1\t90\t.\t+\t0\tID=c1;Parent=g1;Ontology_term=GO:0000001",
+             "chr1\t.\tgene\t1\t100\t.\t+\t.\tID=g1;Name=second",          # repeated line
+             "chr1\t.\tgene\t50\t300\t.\t+\t.\tID=g2;Name=other"]
+    for units in (2_000_000, 1):                     # duplicate in the pending batch / written
+        root = tmp_path / str(units)
+        gff = root / "t.gff"
+        gff.parent.mkdir()
+        gff.write_text("\n".join(lines) + ("\nchr2\t.\tgene\t1\t100\t.\t+\t.\tID=g1;Name=third\n"
+                                           "chr2\t.\tgene\t1\t100\t.\t+\t.\tID=g1;Name=fourth\n"
+                                           # back on chr1: units=1 has written g1 by now
+                                           "chr1\t.\tgene\t1\t100\t.\t+\t.\tID=g1;Name=fifth\n"))
+        harvest_annotation(_job(gff), per_gff_root=root / "per_gff", memory_flush_units=units)
+        conn = sqlite3.connect(str(shard_sqlite_path(root / "per_gff", "test1")))
+        genes = conn.execute("SELECT local_id, source_gene_id, seqid, primary_name FROM gene "
+                             "ORDER BY local_id").fetchall()
+        assert genes == [(0, "g1", "chr1", "first"), (1, "g2", "chr1", "other"),
+                         (2, "g1", "chr2", "third")]
+        assert read_shard_meta(conn)["n_duplicate_genes"] == "3"
+        assert {r[0] for r in conn.execute("SELECT local_id FROM gene_xref")} <= {0, 1, 2}
+        assert "3 repeated gene line(s) skipped" in capsys.readouterr().err
