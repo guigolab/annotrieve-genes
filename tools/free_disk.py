@@ -24,15 +24,17 @@ What it looks at (each line of the report is one item with its size):
 
 Nothing is followed through symlinks and nothing outside --work-dir and --results-dir is touched.
 
---apply refuses (exit 75) while the sync runs, since it would delete what the sync is
-writing; --wait waits for the sync to finish instead. The lock is the sync container's
-(``docker exec annotrieve-xrefs-sync python -m gene_corpus.lock --check``), or --lock-file when
-that file exists here (run inside the container).
+--apply holds the sync's lock from the first deletion to the last, so a sync cannot start
+under it (the scheduled one waits for it). While a sync runs, --apply refuses (exit 75), or
+waits for it with --wait. On the host (``docker`` available) the lock is taken in the sync
+container (``docker exec -i annotrieve-xrefs-sync python -m gene_corpus.lock --hold``, held until
+this tool ends); inside the container, or with --lock-file, the local lock file is used.
 Memory use is constant: directories are walked one at a time.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -41,6 +43,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -172,30 +175,58 @@ def find_scratch(work: Path, now: float) -> list[Item]:
             if not p.name.startswith(".nfs") and _age_s(p, now) > HOUR]
 
 
-def sync_running(lock_file: Path, container: str) -> str | None:
-    """Why a sync is known to run now, or None. Asks the lock file when it exists on this
-    machine, else the sync container (not running, or no docker here: no sync)."""
-    if lock_file.exists():
+class SyncBusy(Exception):
+    """A sync holds the lock."""
+
+
+@contextlib.contextmanager
+def sync_lock(lock_file: Path | None, container: str, wait: bool) -> Iterator[None]:
+    """Hold the sync's lock for the block. Raises ``SyncBusy`` while a sync runs (unless
+    ``wait``). ``lock_file`` given, or no ``docker`` here (inside the container): that local file.
+    Else the sync container takes it and keeps it until the block ends; if the container cannot
+    be asked (not running), no sync can run, and the block runs without it."""
+    if lock_file is None and shutil.which("docker") is None:
+        lock_file = LOCK_FILE
+    if lock_file is not None:
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
         with open(lock_file, "a") as fh:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return f"a sync is running (lock {lock_file})"
-            fcntl.flock(fh, fcntl.LOCK_UN)
-        return None
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    why = f"a sync is running (lock {lock_file})"
+                    if not wait:
+                        raise SyncBusy(why) from None
+                    print(f"{why}: waiting for it to finish", file=sys.stderr, flush=True)
+                    time.sleep(30)
+            yield
+        return
+    cmd = ["docker", "exec", "-i", container, "python", "-m", "gene_corpus.lock", "--hold"]
     try:
-        r = subprocess.run(["docker", "exec", container, "python", "-m", "gene_corpus.lock",
-                            "--check"], capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"note: cannot ask {container} whether a sync runs ({exc}); going on",
+        proc = subprocess.Popen(cmd + (["--wait"] if wait else []), stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+    except OSError as exc:
+        print(f"note: cannot ask {container} for the sync's lock ({exc}); going on",
               file=sys.stderr)
-        return None
-    if r.returncode == EXIT_BUSY:
-        return f"a sync is running in {container} (lock {LOCK_FILE} there)"
-    if r.returncode != 0:
-        print(f"note: {container} did not answer ({(r.stderr or r.stdout).strip()[:200]}); "
-              "taken as no sync running", file=sys.stderr)
-    return None
+        yield
+        return
+    try:
+        line = proc.stdout.readline().strip()          # "held", or nothing when it exited
+        if line != "held":
+            code = proc.wait(timeout=60)
+            if code == EXIT_BUSY:
+                raise SyncBusy(f"a sync is running in {container} (lock {LOCK_FILE} there)")
+            print(f"note: {container} did not take the lock (exit {code}); taken as no sync "
+                  "running", file=sys.stderr)
+        yield
+    finally:
+        if proc.poll() is None:                        # let go of the lock
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def find_shard_temp(work: Path) -> list[Item]:
@@ -281,10 +312,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--apply", action="store_true", help="delete (default: only list)")
     ap.add_argument("--wait", action="store_true",
                     help="with --apply: wait while a sync runs instead of exiting 75")
-    ap.add_argument("--lock-file", type=Path, default=LOCK_FILE,
-                    help=f"the sync's lock when it is on this machine (default {LOCK_FILE})")
+    ap.add_argument("--lock-file", type=Path, default=None,
+                    help=f"use this local lock file (default: {LOCK_FILE} inside the container; "
+                         "on the host, the sync container's)")
     ap.add_argument("--sync-container", default=SYNC_CONTAINER,
-                    help=f"else, ask this container (default {SYNC_CONTAINER})")
+                    help=f"on the host, the container that holds the lock (default {SYNC_CONTAINER})")
     return ap
 
 
@@ -294,13 +326,18 @@ def main(argv: list[str] | None = None) -> int:
     if not work.is_dir():
         print(f"--work-dir is not a directory: {work}", file=sys.stderr)
         return 2
-    if args.apply:
-        while (why := sync_running(args.lock_file, args.sync_container)) is not None:
-            if not args.wait:
-                print(f"{why}; try again later, or add --wait", file=sys.stderr)
-                return EXIT_BUSY
-            print(f"{why}: waiting for it to finish", file=sys.stderr, flush=True)
-            time.sleep(30)
+    if not args.apply:
+        return _run(args, work)
+    try:
+        with sync_lock(args.lock_file, args.sync_container, args.wait):
+            return _run(args, work)
+    except SyncBusy as exc:
+        print(f"{exc}; try again later, or add --wait", file=sys.stderr)
+        return EXIT_BUSY
+
+
+def _run(args, work: Path) -> int:
+    """List, and with --apply delete (the caller holds the sync's lock then)."""
     now = time.time()
     items: list[Item] = []
     items += find_versions(work, args.keep_versions)

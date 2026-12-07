@@ -18,10 +18,14 @@ sys.modules["free_disk"] = free_disk
 SPEC.loader.exec_module(free_disk)
 
 
+REAL_SYNC_LOCK = free_disk.sync_lock
+
+
 @pytest.fixture(autouse=True)
 def _no_sync_running(monkeypatch):
-    """--apply asks whether a sync runs (docker exec): no sync, unless a test says otherwise."""
-    monkeypatch.setattr(free_disk, "sync_running", lambda *a: None)
+    """--apply takes the sync's lock (docker exec): free, unless a test says otherwise."""
+    import contextlib
+    monkeypatch.setattr(free_disk, "sync_lock", lambda *a: contextlib.nullcontext())
 
 
 def _file(path: Path, n: int = 100, age_s: float = 0) -> Path:
@@ -154,10 +158,7 @@ def test_old_build_scratch_is_removed_and_fresh_scratch_kept(tree):
 
 
 def _real_sync_running(monkeypatch):
-    monkeypatch.setattr(free_disk, "sync_running", REAL_SYNC_RUNNING)
-
-
-REAL_SYNC_RUNNING = free_disk.sync_running
+    monkeypatch.setattr(free_disk, "sync_lock", REAL_SYNC_LOCK)
 
 
 def test_apply_refuses_while_a_sync_holds_the_lock(tree, tmp_path, monkeypatch, capsys):
@@ -192,17 +193,68 @@ def test_apply_with_wait_runs_once_the_sync_is_done(tree, tmp_path, monkeypatch)
     assert waits == [1] and not (work / "serve" / "v1").exists()
 
 
-@pytest.mark.parametrize("rc,running", [(75, True), (0, False), (1, False)])
-def test_without_a_local_lock_the_sync_container_is_asked(tmp_path, monkeypatch, rc, running):
-    import subprocess
-    seen = []
+def test_apply_holds_the_lock_while_it_deletes(tree, tmp_path, monkeypatch):
+    import fcntl
+    _real_sync_running(monkeypatch)
+    work, _ = tree
+    lock = tmp_path / "sync.lock"
+    real_remove, held = free_disk.remove, []
 
-    def fake_run(cmd, **kw):
-        seen.append(cmd)
-        return subprocess.CompletedProcess(cmd, rc, "", "Error: No such container" if rc == 1 else "")
+    def remove(item):
+        with open(lock, "a") as fh:                    # a sync starting now finds it taken
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+        real_remove(item)
 
-    monkeypatch.setattr(free_disk.subprocess, "run", fake_run)
-    why = REAL_SYNC_RUNNING(tmp_path / "absent.lock", "annotrieve-xrefs-sync")
-    assert (why is not None) == running
-    assert seen == [["docker", "exec", "annotrieve-xrefs-sync", "python", "-m", "gene_corpus.lock",
-                     "--check"]]
+    monkeypatch.setattr(free_disk, "remove", remove)
+    assert free_disk.main(["--work-dir", str(work), "--apply", "--lock-file", str(lock)]) == 0
+    assert held and all(held)
+
+
+class _Docker:
+    """``docker exec -i <container> python -m gene_corpus.lock --hold``, faked."""
+
+    def __init__(self, first_line: str, code: int):
+        import io
+        self.stdout = io.StringIO(first_line)
+        self.stdin = io.StringIO()
+        self.code = code
+        self.cmd = None
+
+    def __call__(self, cmd, **kw):
+        self.cmd = cmd
+        return self
+
+    def poll(self):
+        return None if not self.stdin.closed else self.code
+
+    def wait(self, timeout=None):
+        return self.code
+
+    def kill(self):
+        pass
+
+
+@pytest.mark.parametrize("first_line,code,outcome", [
+    ("held\n", 0, "held"), ("", 75, "busy"), ("", 1, "unasked")])
+def test_on_the_host_the_sync_container_holds_the_lock(monkeypatch, first_line, code, outcome):
+    fake = _Docker(first_line, code)
+    monkeypatch.setattr(free_disk.subprocess, "Popen", fake)
+    monkeypatch.setattr(free_disk.shutil, "which", lambda name: "/usr/bin/docker")
+    ran = []
+    try:
+        with REAL_SYNC_LOCK(None, "annotrieve-xrefs-sync", False):
+            ran.append(fake.stdin.closed)              # still held inside the block
+    except free_disk.SyncBusy:
+        ran.append("busy")
+    assert fake.cmd == ["docker", "exec", "-i", "annotrieve-xrefs-sync", "python", "-m",
+                        "gene_corpus.lock", "--hold"]
+    if outcome == "held":
+        assert ran == [False] and fake.stdin.closed    # let go after the block
+    elif outcome == "busy":
+        assert ran == ["busy"]
+    else:
+        assert ran == [False]                          # no container: no sync can run

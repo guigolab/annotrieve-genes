@@ -118,3 +118,22 @@ def test_the_scheduled_service_waits_for_the_lock_instead_of_spinning(tmp_path, 
     sync_mod.schedule_loop(args, ["--daily", "--work-dir", str(tmp_path), "--files-root", "/f"],
                          clock=lambda: 4_000_000_000.0, sleep=lambda s: None, max_runs=1)
     assert launched and "--wait" in launched[0]
+
+
+def test_hold_command_keeps_the_lock_until_stdin_closes(tmp_path):
+    path = tmp_path / "sync.lock"
+    env = {k: v for k, v in os.environ.items() if k != lock_mod.HELD_ENV}
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO), env.get("PYTHONPATH")) if p)
+    hold = [sys.executable, "-m", "gene_corpus.lock", "--hold", "--lock-file", str(path)]
+    p = subprocess.Popen(hold, env=env, cwd=REPO, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         text=True)
+    try:
+        assert p.stdout.readline().strip() == "held"
+        assert lock_mod.is_held(path)
+        second = subprocess.run(hold, env=env, cwd=REPO, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True)
+        assert second.returncode == 75 and "held" not in second.stdout
+    finally:
+        p.stdin.close()
+        assert p.wait(timeout=30) == 0
+    assert not lock_mod.is_held(path)

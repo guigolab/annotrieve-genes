@@ -7,7 +7,9 @@ NFS). A manual command refuses at once with exit 75 while a sync runs, or waits 
 The holder exports ``HELD_ENV``, so the steps a sync runs as child processes do not lock again.
 ``ANNOTRIEVE_XREFS_LOCK_FILE`` changes the default lock file (tests).
 
-    python -m gene_corpus.lock --check   # exit 0: free, 75: held (tools/free_disk.py asks this)
+    python -m gene_corpus.lock --check   # exit 0: free, 75: held
+    python -m gene_corpus.lock --hold [--wait]   # take it, print "held", keep it until stdin ends
+                                                 # (tools/free_disk.py --apply from the host)
 """
 from __future__ import annotations
 
@@ -81,11 +83,25 @@ def add_lock_args(p: argparse.ArgumentParser) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="gene_corpus.lock", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--check", action="store_true", required=True,
-                    help="exit 0 when the lock is free, 75 when it is held")
+    what = ap.add_mutually_exclusive_group(required=True)
+    what.add_argument("--check", action="store_true",
+                      help="exit 0 when the lock is free, 75 when it is held")
+    what.add_argument("--hold", action="store_true",
+                      help='take the lock, print "held", and keep it until stdin is closed '
+                           "(exit 75 when it is held, unless --wait)")
+    ap.add_argument("--wait", action="store_true", help="with --hold: wait for the lock")
     ap.add_argument("--lock-file", type=Path, default=DEFAULT_LOCK_FILE)
     args = ap.parse_args(argv)
-    return EXIT_BUSY if is_held(args.lock_file) else 0
+    if args.check:
+        return EXIT_BUSY if is_held(args.lock_file) else 0
+    try:
+        with work_lock(args.lock_file, wait=args.wait):
+            print("held", flush=True)
+            sys.stdin.read()                           # until the caller closes it (or dies)
+    except Busy as exc:
+        _log(str(exc))
+        return EXIT_BUSY
+    return 0
 
 
 if __name__ == "__main__":
