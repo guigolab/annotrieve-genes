@@ -75,6 +75,7 @@ from gene_corpus.sql.catalogue import (
     CatalogueError,
     fetch_report_lines,
     load_catalogue,
+    report_file_lines,
     report_url,
 )
 from gene_corpus.sql.manifest import (
@@ -200,9 +201,8 @@ def fetch_report(api_base: str, dest: Path, timeout: float) -> Path:
 
 def load_report(conn: sqlite3.Connection, report: Path, files_root: str,
                 max_removed: float | None = None) -> dict:
-    with report.open(encoding="utf-8") as fh:
-        st = load_catalogue(conn, (line.rstrip("\r\n") for line in fh), files_root=files_root,
-                            max_removed=max_removed)
+    st = load_catalogue(conn, report_file_lines(report), files_root=files_root,
+                        max_removed=max_removed)
     return {"rows": st.rows, "added": st.added, "removed": st.removed, "changed": st.changed,
             "added_ids": st.added_ids, "removed_ids": st.removed_ids,
             "matched_annotations": st.matched_annotations, "catalogue_only": st.catalogue_only,

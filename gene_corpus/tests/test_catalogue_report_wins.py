@@ -112,3 +112,19 @@ def test_old_manifest_gets_the_missing_sync_columns(tmp_path):
     conn = open_manifest(path)
     assert conn.execute("SELECT missing_syncs, missing_since FROM annotation").fetchone() == (0, None)
     open_manifest(path).close()           # idempotent
+
+
+def test_a_carriage_return_inside_a_field_keeps_the_row_whole(tmp_path):
+    from gene_corpus.catalog.report import parse_report_rows
+    from gene_corpus.sync import load_report
+    rep = tmp_path / "report.tsv"
+    rep.write_bytes((HEADER + "\r\n" + row("a1", org="Homo\rsapiens") + "\r\n"
+                     + row("a2") + "\n").encode())
+    conn = manifest_with(tmp_path, "a1", "a2")
+    st = load_report(conn, rep, "/r")
+    assert st["rows"] == 2 and st["added"] == 2
+    assert sorted(r[0] for r in conn.execute("SELECT annotation_id FROM catalogue")) == ["a1", "a2"]
+    assert fields(conn, "a1")[1] == "Homo sapiens"
+    got = {r.annotation_id: r for r in parse_report_rows(rep)}      # the harvest's reader
+    assert set(got) == {"a1", "a2"} and got["a1"].organism_name == "Homo sapiens"
+    assert got["a1"].database == "RefSeq"

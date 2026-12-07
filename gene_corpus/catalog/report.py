@@ -180,8 +180,10 @@ def _parse_root_type_counts(raw: str | None) -> dict[str, int] | None:
 def parse_report_rows(report: Path) -> list[ReportRow]:
     """Parse TSV; keep Ensembl / GenBank / RefSeq only (client-side belt)."""
     rows: list[ReportRow] = []
-    with report.open(encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
+    # Rows end at "\n" only; a stray "\r" inside a field is a space (csv would end the row there).
+    with report.open(encoding="utf-8", newline="\n") as handle:
+        reader = csv.DictReader((line.rstrip("\r\n").replace("\r", " ") for line in handle),
+                                delimiter="\t")
         for row in reader:
             database = (row.get("database") or "").strip()
             if database.casefold() not in ALLOWED_DATABASES:

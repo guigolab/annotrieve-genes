@@ -86,6 +86,14 @@ def fetch_report_lines(url: str, *, timeout: float = 120.0) -> Iterator[str]:
         raise CatalogueError(f"cannot fetch {url}: {exc}") from exc
 
 
+def report_file_lines(path) -> Iterator[str]:
+    """A saved report's rows. Split on "\n" only (as ``fetch_report_lines``): universal newlines
+    would also split at a "\r" inside a field and turn one annotation into two broken rows."""
+    with open(path, encoding="utf-8", newline="\n") as fh:
+        for line in fh:
+            yield line.rstrip("\r\n")
+
+
 def _lineage_taxids(taxid: int | None, lineage: str) -> set[int]:
     out: set[int] = set()
     for part in lineage.split(";"):
@@ -125,7 +133,9 @@ def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str], *,
     report's annotations is refused (:class:`CatalogueShrunk`) and nothing changes, since a
     catalogue that suddenly shrinks is more likely an Annotrieve fault than real removals.
     """
-    reader = csv.reader(iter(lines), delimiter="\t", quoting=csv.QUOTE_NONE)
+    # A stray "\r" inside a field would end the row for csv: make it a space.
+    reader = csv.reader((line.replace("\r", " ") for line in lines), delimiter="\t",
+                        quoting=csv.QUOTE_NONE)
     try:
         header = next(reader)
     except StopIteration:

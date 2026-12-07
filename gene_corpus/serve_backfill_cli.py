@@ -31,6 +31,7 @@ from gene_corpus.sql.catalogue import (
     apply_catalogue,
     fetch_report_lines,
     load_catalogue,
+    report_file_lines,
     report_url,
 )
 from gene_corpus.sql.manifest import (
@@ -141,9 +142,8 @@ def _cmd_catalogue(args) -> int:
     conn = open_manifest(manifest)
     try:
         if args.tsv_file:
-            with open(args.tsv_file, encoding="utf-8") as fh:
-                stats = load_catalogue(conn, (line.rstrip("\r\n") for line in fh),
-                                       files_root=args.files_root)
+            stats = load_catalogue(conn, report_file_lines(args.tsv_file),
+                                   files_root=args.files_root)
             source = str(args.tsv_file)
         else:
             source = args.url or report_url(args.api_base)
