@@ -131,26 +131,36 @@ def annotation_values(loci: sqlite3.Connection, name_id: int, scope: set[int],
 
 
 def column_masks(pres: sqlite3.Connection, all_mask: int, columns: list[dict],
-                 scope: set[int]) -> list[set[int]]:
-    """Annotations (ordinals) of each column, limited to the request's scope."""
-    out = []
-    for col in columns:
-        mask = scope_mask(pres, all_mask, col["taxids"], [])
-        out.append({o for o in iter_bits(mask) if o in scope})
-    return out
+                 scope: set[int]) -> list[int]:
+    """Annotations of each column as a bitset (bit ``o`` = ordinal ``o``), within the scope.
+
+    One int per column (~2 KB for 18,000 annotations) instead of a set of ints (~1 MB)."""
+    in_scope = all_mask
+    if len(scope) < all_mask.bit_count():
+        in_scope = 0
+        for o in scope:
+            in_scope |= 1 << o
+    return [scope_mask(pres, all_mask, col["taxids"], []) & in_scope for col in columns]
+
+
+def _columns_of(col_masks: list[int]) -> dict[int, tuple[int, ...]]:
+    """ordinal -> the columns holding it. Most ordinals share a few combinations: one tuple each."""
+    lists: dict[int, list[int]] = {}
+    for ci, mask in enumerate(col_masks):
+        for o in iter_bits(mask):
+            lists.setdefault(o, []).append(ci)
+    shared: dict[tuple[int, ...], tuple[int, ...]] = {}
+    return {o: shared.setdefault(tuple(cis), tuple(cis)) for o, cis in lists.items()}
 
 
 def summarise(loci: sqlite3.Connection, q: LociQuery, names: list[dict],
-              col_sets: list[set[int]]) -> list[list]:
+              col_sets: list[int]) -> list[list]:
     """Rows ``[name_i, column_i, n_with_gene, n_multi_copy, mean, min, p25, median, p75, max, hist, p5, p95]``.
 
     Cells without the gene are left out. Columns may overlap; an annotation counts in each column
-    that holds it.
+    that holds it. ``col_sets`` are the bitsets of :func:`column_masks`.
     """
-    cols_of: dict[int, list[int]] = {}
-    for ci, members in enumerate(col_sets):
-        for o in members:
-            cols_of.setdefault(o, []).append(ci)
+    cols_of = _columns_of(col_sets)
     rows: list[list] = []
     for ni, item in enumerate(names):
         values: list[list[float]] = [[] for _ in col_sets]

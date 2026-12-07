@@ -165,10 +165,14 @@ def _j(value) -> str:
 
 
 _LISTS: dict[tuple, str] = {}
+_MEMO_MAX_LEN = 8          # only short lists are kept: they are the ones rows share
 
 
 def _ints(values: Sequence[int]) -> str:
-    """JSON text of a short list of ints (memoized: most rows share the same few lists)."""
+    """JSON text of a list of ints. Short ones are memoized (most rows share the same few lists);
+    long ones are not, so the memo stays a few hundred KB however long the requests' lists are."""
+    if len(values) > _MEMO_MAX_LEN:
+        return "[" + ",".join(map(str, values)) + "]"
     key = tuple(values)
     text = _LISTS.get(key)
     if text is None:

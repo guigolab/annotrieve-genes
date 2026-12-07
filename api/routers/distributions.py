@@ -95,7 +95,7 @@ def _run_summary(body: DistributionsBody):
         head = {**_head(q, data_version), "bins": BINS,
                 "names": [{"name": n["name"], "term": n["term"]} for n in names], **est}
         col_sets = column_masks(pres, reader.all_mask, columns, q.scope)
-        head["columns"] = [{"id": c["id"], "taxids": c["taxids"], "n_annotations": len(s)}
+        head["columns"] = [{"id": c["id"], "taxids": c["taxids"], "n_annotations": s.bit_count()}
                            for c, s in zip(columns, col_sets)]
         if body.dry_run:
             return head

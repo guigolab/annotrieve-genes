@@ -221,3 +221,11 @@ def test_bin_and_quantile_helpers() -> None:
     assert quantile([5.0], 0.5) == 5.0
     assert quantile([1.0, 2.0, 3.0, 4.0], 0.5) == 2.5
     assert quantile([1.0, 2.0, 3.0, 4.0], 0.25) == 1.75
+
+
+def test_columns_are_bitsets_and_shared_tuples() -> None:
+    from services.distributions import _columns_of
+    cols = _columns_of([0b0110, 0b0100, 0])
+    assert cols == {1: (0,), 2: (0, 1)}
+    again = _columns_of([0b1100, 0b1100])
+    assert again[2] is again[3]                      # one tuple per combination

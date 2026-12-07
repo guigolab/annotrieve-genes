@@ -67,3 +67,11 @@ def test_count_loci_uses_totals_and_falls_back_for_older_indexes():
         if new:   # prove the totals are what is read: tamper with the rows
             c.execute("DELETE FROM locus")
             assert _count_loci(c, 7, "suggest", None) == 2
+
+
+def test_long_term_lists_are_not_memoized() -> None:
+    from services import presence_hits as ph
+    ph._LISTS.clear()
+    assert ph._ints(list(range(500))) == "[" + ",".join(map(str, range(500))) + "]"
+    assert ph._LISTS == {}
+    assert ph._ints([1, 2]) == "[1,2]" and (1, 2) in ph._LISTS
