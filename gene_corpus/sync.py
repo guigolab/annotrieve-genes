@@ -487,12 +487,58 @@ def next_slot(now: datetime, weekday: int, hour: int, minute: int) -> datetime:
     return datetime(slot.year, slot.month, slot.day, hour, minute, tzinfo=now.tzinfo) + timedelta(days=7)
 
 
-def _last_started(out_dir: Path) -> datetime | None:
+RETRY_AFTER = timedelta(hours=6)   # a failed weekly sync is tried again this long after it ended
+MAX_RETRIES = 3                    # at most this many tries after the slot's first run
+
+
+def _when(raw) -> datetime | None:
     try:
-        raw = json.loads((out_dir / STATUS_FILE).read_text())["started_at"]
         return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (ValueError, TypeError):
         return None
+
+
+def _last_status(out_dir: Path) -> dict | None:
+    try:
+        raw = json.loads((out_dir / STATUS_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) and _when(raw.get("started_at")) else None
+
+
+def _runs_since(out_dir: Path, since: datetime) -> int:
+    """Syncs started at or after ``since`` (from the kept reports, ``serve/sync/*.json``)."""
+    n = 0
+    for p in (out_dir / "sync").glob("20*.json"):
+        try:
+            started = _when(json.loads(p.read_text()).get("started_at"))
+        except (OSError, ValueError, AttributeError):
+            continue
+        if started is not None and started >= since:
+            n += 1
+    return n
+
+
+def next_run(now: datetime, out_dir: Path, weekday: int, hour: int, minute: int) -> datetime:
+    """When the weekly service starts its next sync (``now`` or earlier: at once).
+
+    The slot's sync runs at the slot, or at once if the container was down then. A sync that failed
+    (Annotrieve unreachable, a redeploy, a crashed step) is tried again ``RETRY_AFTER`` after it
+    ended, up to ``MAX_RETRIES`` times before the next slot. With no sync on record, the next slot.
+    """
+    slot = latest_slot(now, weekday, hour, minute)
+    upcoming = next_slot(now, weekday, hour, minute)
+    last = _last_status(out_dir)
+    if last is None:
+        return upcoming
+    started = _when(last["started_at"])
+    if started < slot:
+        return now                                            # missed the slot
+    if last.get("outcome") == "failed" and _runs_since(out_dir, slot) <= MAX_RETRIES:
+        retry = (_when(last.get("finished_at")) or started) + RETRY_AFTER
+        if retry < upcoming:
+            return max(now, retry.astimezone(now.tzinfo))
+    return upcoming
 
 
 def child_argv(argv: list[str]) -> list[str]:
@@ -535,22 +581,21 @@ def weekly_loop(args, argv: list[str], *, clock: Callable[[], float] = time.time
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
             return subprocess.Popen([sys.executable, "-m", "gene_corpus.sync", *a], cwd=REPO_ROOT, env=env)
 
-    now = datetime.fromtimestamp(clock(), tz)
-    last = _last_started(out_dir)
-    due = latest_slot(now, weekday, hour, minute)
-    run_now = last is not None and last < due
+    last = _last_status(out_dir)
     _log(f"weekly: {args.weekday} {args.at} {args.timezone}; last sync "
-         f"{last.isoformat() if last else 'none recorded'}" + ("; missed a slot, running now" if run_now else ""))
+         + (f"{last['started_at']} ({last.get('outcome')})" if last else "none recorded"))
     runs = 0
     while not state["stop"]:
-        if not run_now:
-            target = next_slot(datetime.fromtimestamp(clock(), tz), weekday, hour, minute)
+        now = datetime.fromtimestamp(clock(), tz)
+        target = next_run(now, out_dir, weekday, hour, minute)
+        if target > now:
             _log(f"weekly: next sync {target.isoformat()}")
             while not state["stop"] and clock() < target.timestamp():
                 sleep(min(1.0, max(0.0, target.timestamp() - clock())))   # docker stop: quick exit
             if state["stop"]:
                 break
-        run_now = False
+        else:
+            _log("weekly: running now (missed slot or retry due)")
         state["proc"] = launch(child)
         code = state["proc"].wait()
         state["proc"] = None

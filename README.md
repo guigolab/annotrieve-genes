@@ -341,7 +341,7 @@ To publish only when all three files are ready, stage instead: `build --no-publi
 
 The stored GFF paths are therefore `/data/annotations/<taxid>/<assembly>/<file>`, which the API opens directly. The first sync rewrites the older `/data/annotrieve/files/...` paths.
 
-The service runs `python -m gene_corpus.sync --weekly`. That is a loop that starts one sync per week as a child process (`--weekday`, `--at` and `--timezone` change the slot). If the container was down at the scheduled time, it runs the missed sync as soon as it starts again. If no sync has ever run, it waits for the next Monday.
+The service runs `python -m gene_corpus.sync --weekly`. That is a loop that starts one sync per week as a child process (`--weekday`, `--at` and `--timezone` change the slot). If the container was down at the scheduled time, it runs the missed sync as soon as it starts again. A sync that failed (Annotrieve unreachable, a redeploy, a crashed step) is tried again 6 hours after it ended, at most 3 more times before the next Monday. If no sync has ever run, it waits for the next Monday.
 
 One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`; a second run exits 75):
 

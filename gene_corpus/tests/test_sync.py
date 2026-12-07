@@ -449,6 +449,44 @@ def test_weekly_first_start_without_history_waits(tmp_path):
     assert launched[0][1] == _dt(2026, 11, 30, 1, 0, tzinfo=MADRID)
 
 
+def _history(tmp_path, runs, outcome_last="failed"):
+    """runs: UTC start times of this week's syncs (oldest first); the last one is the status."""
+    serve = tmp_path / "serve"
+    (serve / "sync").mkdir(parents=True, exist_ok=True)
+    for i, started in enumerate(runs):
+        outcome = outcome_last if i == len(runs) - 1 else "failed"
+        finished = started[:17] + "59Z"               # ended within the same minute
+        rep = {"started_at": started, "finished_at": finished, "outcome": outcome}
+        (serve / "sync" / f"{started.replace(':', '').replace('-', '')}.json").write_text(json.dumps(rep))
+    (serve / "sync_status.json").write_text(json.dumps(rep))
+
+
+def test_weekly_retries_a_failed_sync_six_hours_later(tmp_path):
+    # Mon 7 Dec 01:00 Madrid = 00:00 UTC; it failed at once; the container restarted at 02:30
+    _history(tmp_path, ["2026-12-07T00:00:05Z"])
+    launched = _loop(tmp_path, _dt(2026, 12, 7, 2, 30, tzinfo=MADRID))
+    assert launched[0][1] == _dt(2026, 12, 7, 7, 0, 59, tzinfo=MADRID)
+
+
+def test_weekly_gives_up_after_three_retries(tmp_path):
+    _history(tmp_path, ["2026-12-07T00:00:05Z", "2026-12-07T06:00:15Z", "2026-12-07T12:00:25Z",
+                        "2026-12-07T18:00:35Z"])
+    launched = _loop(tmp_path, _dt(2026, 12, 8, 9, 0, tzinfo=MADRID))
+    assert launched[0][1] == _dt(2026, 12, 14, 1, 0, tzinfo=MADRID)
+
+
+def test_weekly_third_retry_is_still_made(tmp_path):
+    _history(tmp_path, ["2026-12-07T00:00:05Z", "2026-12-07T06:00:15Z", "2026-12-07T12:00:25Z"])
+    launched = _loop(tmp_path, _dt(2026, 12, 7, 13, 30, tzinfo=MADRID))
+    assert launched[0][1] == _dt(2026, 12, 7, 19, 0, 59, tzinfo=MADRID)
+
+
+def test_weekly_a_successful_sync_waits_for_the_next_slot(tmp_path):
+    _history(tmp_path, ["2026-12-07T00:00:05Z"], outcome_last="published")
+    launched = _loop(tmp_path, _dt(2026, 12, 7, 2, 30, tzinfo=MADRID))
+    assert launched[0][1] == _dt(2026, 12, 14, 1, 0, tzinfo=MADRID)
+
+
 def test_weekly_stops_on_sigterm_while_waiting(tmp_path):
     import signal as _signal
     serve = tmp_path / "serve"
