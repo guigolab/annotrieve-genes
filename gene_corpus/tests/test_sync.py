@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import os
 import json
 import sqlite3
 from pathlib import Path
@@ -461,3 +462,59 @@ def test_weekly_stops_on_sigterm_while_waiting(tmp_path):
 
     assert sync_mod.weekly_loop(args, argv, clock=lambda: clock["t"], sleep=sleep,
                                 launch=lambda a: pytest.fail("must not start")) == 0
+
+
+# --- stopping a step ----------------------------------------------------------------------------
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:                                           # a zombie child of ours is not alive
+        with open(f"/proc/{pid}/stat") as fh:
+            return fh.read().split(") ", 1)[1][0] != "Z"
+    except OSError:
+        return False
+
+
+def test_a_stopped_sync_lets_its_step_clean_up_and_leaves_no_worker(tmp_path, monkeypatch):
+    import signal
+    import threading
+    import time
+    monkeypatch.setattr(sync_mod, "STEP_STOP_GRACE_S", 20.0)
+    old = signal.signal(signal.SIGTERM, sync_mod._on_signal)
+
+    def stop_when_ready():
+        for _ in range(200):
+            if (tmp_path / "ready").exists():
+                break
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)          # docker stop reaches the sync
+
+    t = threading.Thread(target=stop_when_ready)
+    t.start()
+    try:
+        with pytest.raises(sync_mod.Interrupted):
+            sync_mod.run_module("gene_corpus.tests._slow_step", [str(tmp_path)])
+    finally:
+        t.join()
+        signal.signal(signal.SIGTERM, old)
+    assert (tmp_path / "cleaned").exists()             # the step's own clean-up ran
+    worker = int((tmp_path / "worker.pid").read_text())
+    for _ in range(50):
+        if not _alive(worker):
+            break
+        time.sleep(0.1)
+    assert not _alive(worker)
+
+
+def test_a_sync_clears_scratch_left_by_a_killed_step(env):
+    work, _ = env
+    scratch = work / "serve" / "tmp"
+    (scratch / "presence-runs-abc").mkdir(parents=True)
+    (scratch / "presence-runs-abc" / "run0.tsv").write_text("x")
+    (scratch / "x.names.sqlite").write_text("x")
+    rep, _ = run_sync(env, ["a0", "a1"])
+    assert rep["outcome"] == "published"
+    assert not (scratch / "presence-runs-abc").exists() and not (scratch / "x.names.sqlite").exists()

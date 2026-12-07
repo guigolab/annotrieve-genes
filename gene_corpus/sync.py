@@ -59,6 +59,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -113,13 +114,71 @@ def _utc() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+STEP_STOP_GRACE_S = 120.0   # a step asked to stop gets this long to clean up (compose gives 5 min)
+
+
+def _kill_group(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_step(proc: subprocess.Popen, grace_s: float = STEP_STOP_GRACE_S) -> None:
+    """Stop a running step and everything it started.
+
+    SIGINT reaches the step and its pool workers as KeyboardInterrupt, so its own clean-up runs
+    (half-written files, scratch runs); whatever still lives after ``grace_s`` is killed. A second
+    stop signal meanwhile does not cut this short.
+    """
+    main = threading.current_thread() is threading.main_thread()
+    old = signal.signal(signal.SIGTERM, signal.SIG_IGN) if main else None
+    try:
+        _kill_group(proc.pid, signal.SIGINT)
+        try:
+            proc.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            _log(f"step pid {proc.pid} did not stop in {grace_s:.0f} s: killed")
+        _kill_group(proc.pid, signal.SIGKILL)
+        proc.wait()
+    finally:
+        if main:
+            signal.signal(signal.SIGTERM, old)
+
+
 def run_module(module: str, args: list[str]) -> int:
-    """Run ``python -m module args`` from the repository root; its output goes to our stderr."""
+    """Run ``python -m module args`` from the repository root; its output goes to our stderr.
+
+    The step runs in a process group of its own: when the sync is stopped, the step is asked to stop
+    (and given time to clean up) instead of being killed, and no pool worker of it is left behind.
+    """
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
     cmd = [sys.executable, "-m", module, *args]
     _log("run " + " ".join(cmd[2:]))
-    return subprocess.run(cmd, cwd=REPO_ROOT, env=env, stdout=sys.stderr, check=False).returncode
+    proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, stdout=sys.stderr,
+                            start_new_session=True)
+    try:
+        code = proc.wait()
+    except BaseException:
+        stop_step(proc)
+        raise
+    _kill_group(proc.pid, signal.SIGKILL)   # workers of a step that crashed would otherwise linger
+    return code
+
+
+def clear_scratch(path: Path) -> list[str]:
+    """Empty the scratch directory: what is there was left by a step that was stopped or killed.
+
+    Call it holding the sync lock (manual build commands take the same lock)."""
+    gone = []
+    for p in path.iterdir():
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+        gone.append(p.name)
+    return gone
 
 
 # --------------------------------------------------------------------------
@@ -249,7 +308,11 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
     per_gff = work / "per_gff"
     out_dir = work / "serve"
     # Before any SQLite or temp-file use; child steps inherit TMPDIR / SQLITE_TMPDIR.
-    use_scratch_dir(default_scratch(work))
+    scratch = use_scratch_dir(default_scratch(work))
+    left = clear_scratch(scratch)
+    if left:
+        _log(f"removed {len(left)} scratch leftovers of an earlier stopped run: "
+             f"{', '.join(sorted(left)[:10])}{' ...' if len(left) > 10 else ''}")
     sync_dir = out_dir / "sync"
     sync_dir.mkdir(parents=True, exist_ok=True)
     manifest = out_dir / "manifest.sqlite"

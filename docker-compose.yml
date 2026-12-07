@@ -109,6 +109,8 @@ services:
       dockerfile: api/Dockerfile
     container_name: annotrieve-xrefs-sync
     restart: always
+    # A real PID 1 (tini): reaps the processes of stopped steps and forwards docker stop's SIGTERM.
+    init: true
     # The owner of /data/annotrieve/gene_corpus on the host (set GENE_CORPUS_UID / GENE_CORPUS_GID in .env).
     user: "${GENE_CORPUS_UID:-1000}:${GENE_CORPUS_GID:-1000}"
     working_dir: /home/appuser
