@@ -110,3 +110,52 @@ def test_loci_ref_command_alone_replaces_the_file(tmp_path):
     assert serve_build_main(["loci-ref", "--work-dir", str(work)]) == 0
     assert ref_file.exists()
     assert sqlite3.connect(ref_file).execute("SELECT COUNT(*) FROM ref").fetchone()[0] > 0
+
+
+def many_loci_corpus(tmp_path, n=3):
+    """``hox`` is the symbol of 40 genes and an alias of 10 more in each annotation; gene 5 also
+    lists it as an alias (the symbol row must win, one locus per gene)."""
+    from gene_corpus.tests.test_presence_from_sidecars import tsv
+    from gene_corpus.tests.test_sidecar_manifest import make_shard
+    from gene_corpus.tests.test_sync import genes
+    work = tmp_path / "corpus"
+    for i in range(n):
+        xrefs = [(g, "symbol", "hox", None, "gff", 0) for g in range(1, 41)]
+        xrefs += [(g, "alias", "hox", None, "gff", 0) for g in range(41, 51)]
+        xrefs += [(5, "alias", "hox", None, "gff", 0), (51, "symbol", f"solo{i}", None, "gff", 0)]
+        make_shard(work / "per_gff", f"ann{i}", genes=genes(*range(1, 52)), xrefs=xrefs)
+    rep = tmp_path / "report.tsv"
+    rep.write_text("\n".join(tsv(*[(f"ann{i}", "GCF_1", "G", "Homo sapiens", 9606, "RefSeq", "p",
+                                    "2024-01-01", "1;9606") for i in range(n)])) + "\n")
+    assert serve_build_main(["sidecars", "--work-dir", str(work), "--workers", "1"]) == 0
+    assert serve_build_main(["catalogue", "--work-dir", str(work), "--tsv-file", str(rep)]) == 0
+    assert serve_build_main(["build", "--work-dir", str(work)]) == 0
+    return work
+
+
+def build_direct(work, out, **kw):
+    lfs.build_loci(work / "serve" / "current" / "presence.sqlite", work / "serve" / "manifest.sqlite",
+                   work / "per_gff", out, tmp_dir=out.parent / f"{out.stem}.tmp", log=lambda m: None, **kw)
+    c = sqlite3.connect(out)
+    return list(c.execute("SELECT * FROM locus")), list(c.execute("SELECT * FROM name_loci"))
+
+
+def test_many_loci_per_name_one_row_per_gene_symbol_wins(tmp_path):
+    work = many_loci_corpus(tmp_path)
+    locus, _ = build_direct(work, tmp_path / "a.sqlite")
+    c = sqlite3.connect(tmp_path / "a.sqlite")
+    pres = sqlite3.connect(work / "serve" / "current" / "presence.sqlite")
+    hox = pres.execute("SELECT name_id FROM name_dict WHERE name='hox'").fetchone()[0]
+    rows = c.execute("SELECT ord, local_id, via FROM locus WHERE name_id=?", (hox,)).fetchall()
+    assert len(rows) == 3 * 50 and len(set((o, g) for o, g, _ in rows)) == 3 * 50   # one per gene
+    assert {g for _, g, v in rows if v == 0} == set(range(1, 41))                  # gene 5: symbol
+    assert {g for _, g, v in rows if v == 1} == set(range(41, 51))
+    assert c.execute("SELECT n_loci, n_sym_loci FROM name_loci WHERE name_id=?", (hox,)).fetchone() \
+        == (150, 120)
+
+
+def test_small_annotation_batches_and_mid_name_flushes_give_identical_rows(tmp_path, monkeypatch):
+    work = many_loci_corpus(tmp_path)
+    ref = build_direct(work, tmp_path / "ref.sqlite")
+    monkeypatch.setattr(lfs, "INSERT_BATCH", 7)          # flushes inside one name's run of loci
+    assert build_direct(work, tmp_path / "small.sqlite", max_batch=1) == ref

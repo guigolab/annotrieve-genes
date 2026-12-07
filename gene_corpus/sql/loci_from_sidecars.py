@@ -15,15 +15,20 @@ both keeps 0). ``gene_id`` is the source gene id, ``primary_name`` the gene's ow
 its original case. Coordinates are 1-based inclusive, as in the GFF.
 
 Algorithm, same two levels as the presence build:
-1. Annotations are grouped into batches whose named genes fit a budget (``gene_budget``).
-   For each annotation the ``#genes`` section is loaded (a dict, or an on-disk SQLite table
-   for very large annotations), then its sorted ``#names`` rows are joined to it; the batch
-   is merged into one gzip run.
-2. The runs are merged again; each name's rows are sorted by (ord, local_id) and inserted.
+1. Annotations are grouped into batches whose named genes fit a budget (``gene_budget``),
+   at most ``max_batch`` annotations each (every one holds an open gzip stream and a gene
+   store). For each annotation the ``#genes`` section is loaded (a dict, or an on-disk SQLite
+   table for very large annotations), then its ``#names`` rows are joined to it in
+   (name, local_id, kind) order; the batch is merged into one gzip run sorted by
+   (name, ord, local_id, kind).
+2. The runs are merged again and streamed gene by gene: each (name, ord, local_id) group is
+   one locus (its symbol row wins over its alias row), inserted as it comes.
 
 Memory: about ``gene_budget`` gene tuples per batch (default 300,000, roughly 100 MiB) plus
-one reader per run; very large annotations use a scratch SQLite file under ``tmp_dir``
-(on the NFS work area, never local disk).
+at most ``max_batch`` streams (~22 KiB each) and one reader per run; level 2 holds one gene
+at a time (and the annotation sets of one name), whatever the number of loci of a name. Very
+large annotations use a scratch SQLite file under ``tmp_dir`` (on the NFS work area, never
+local disk).
 """
 from __future__ import annotations
 
@@ -171,8 +176,14 @@ class _GeneStore:
 
 def _annotation_loci(path: Path, ord_: int, store: _GeneStore, counts: dict[int, int]
                      ) -> Iterator[tuple]:
+    """Rows ``(name, kind, ord, local_id, *gene)`` in (name, local_id, kind) order.
+
+    The sidecar lists a name's rows by kind, then local_id; the rows of one name in one
+    annotation (a few, or a few hundred for a multi-copy name) are re-sorted here."""
     n = 0
     prev = None
+    cur: str | None = None
+    pending: list[tuple] = []
     try:
         for name, kind, local_id in iter_names(path):
             key = (name, kind)
@@ -182,8 +193,15 @@ def _annotation_loci(path: Path, ord_: int, store: _GeneStore, counts: dict[int,
             g = store.get(local_id)
             if g is None:
                 raise BuildError(f"{path}: name {name!r} refers to unknown gene {local_id}")
+            if name != cur:
+                pending.sort(key=_IN_NAME)
+                yield from pending
+                pending.clear()
+                cur = name
             n += 1
-            yield (name, kind, ord_, local_id, *g)
+            pending.append((name, kind, ord_, local_id, *g))
+        pending.sort(key=_IN_NAME)
+        yield from pending
     except SidecarError as exc:
         raise BuildError(f"{path}: {exc}") from exc
     counts[ord_] = n
@@ -211,7 +229,8 @@ def _read_run(run_path: Path) -> Iterator[tuple]:
                    int(f[8]), int(f[9]) if f[9] != "" else None, _none(f[10]), _none(f[11]))
 
 
-_KEY = itemgetter(0, 1, 2, 3)
+_IN_NAME = itemgetter(3, 1)            # local_id, kind: within one name of one annotation
+_KEY = itemgetter(0, 2, 3, 1)           # name, ord, local_id, kind: one locus per (name, ord, local_id)
 
 
 def build_loci(
@@ -222,6 +241,7 @@ def build_loci(
     *,
     tmp_dir: Path,
     gene_budget: int = 300_000,
+    max_batch: int = 256,
     verify_sample: int = 30,
     keep_runs: bool = False,
     log: Callable[[str], None] | None = None,
@@ -268,7 +288,8 @@ def build_loci(
         while i < len(named):
             budget = 0
             batch = []
-            while i < len(named) and (not batch or budget + (named[i][2] or 0) <= gene_budget):
+            while i < len(named) and (not batch or (budget + (named[i][2] or 0) <= gene_budget
+                                                    and len(batch) < max_batch)):
                 batch.append(named[i])
                 budget += named[i][2] or 0
                 i += 1
@@ -321,28 +342,31 @@ def build_loci(
             if want is None or want[0] != name:
                 raise BuildError(f"name #{n_names}: loci has {name!r}, presence has "
                                  f"{None if want is None else want[0]!r}")
-            by_gene: dict[tuple[int, int], list] = {}
-            sym_ords: set[int] = set()
+            sym_ords: set[int] = set()            # bounded by the number of annotations
             alias_ords: set[int] = set()
-            for _n, kind, ord_, local_id, sid, start, end, strand, ft, bt, gid, pname in grp:
-                key = (ord_, local_id)
-                if kind == "s":
-                    sym_ords.add(ord_)
-                    by_gene[key] = [sid, start, end, strand, ft, bt, 0, gid, pname]
-                else:
-                    alias_ords.add(ord_)
-                    if key not in by_gene:
-                        by_gene[key] = [sid, start, end, strand, ft, bt, 1, gid, pname]
+            n_genes = n_sym_genes = 0
+            # Rows arrive by (ord, local_id): one gene at a time, never all loci of the name.
+            for (ord_, local_id), gene_rows in groupby(grp, key=itemgetter(2, 3)):
+                locus = None
+                for _n, kind, _o, _l, sid, start, end, strand, ft, bt, gid, pname in gene_rows:
+                    if kind == "s":
+                        sym_ords.add(ord_)
+                        locus = [sid, start, end, strand, ft, bt, 0, gid, pname]
+                    else:
+                        alias_ords.add(ord_)
+                        if locus is None:
+                            locus = [sid, start, end, strand, ft, bt, 1, gid, pname]
+                locus_batch.append((n_names, ord_, local_id, *locus))
+                n_genes += 1
+                n_sym_genes += locus[6] == 0
+                if len(locus_batch) >= INSERT_BATCH:
+                    flush()
             if len(sym_ords) != want[1] or len(alias_ords - sym_ords) != want[2]:
                 raise BuildError(f"{name!r}: loci counts sym={len(sym_ords)} "
                                  f"alias_only={len(alias_ords - sym_ords)} differ from presence "
                                  f"({want[1]}, {want[2]})")
-            for (ord_, local_id) in sorted(by_gene):
-                locus_batch.append((n_names, ord_, local_id, *by_gene[(ord_, local_id)]))
-            n_loci += len(by_gene)
-            nl_batch.append((n_names, len(by_gene), sum(1 for g in by_gene.values() if g[6] == 0)))
-            if len(locus_batch) >= INSERT_BATCH:
-                flush()
+            n_loci += n_genes
+            nl_batch.append((n_names, n_genes, n_sym_genes))
             if time.time() - last_log > 30:
                 last_log = time.time()
                 log(f"level 2: {n_names:,} names, {n_loci:,} loci (at {name!r}) "
