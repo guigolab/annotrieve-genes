@@ -54,6 +54,10 @@ def _each_sync_in_its_own_week(monkeypatch):
     """Absence counts once per ISO week; these tests run several "weekly" syncs in a row."""
     weeks = iter(range(1, 10_000))
     monkeypatch.setattr(sync_mod, "iso_week", lambda t=None: f"2026-W{next(weeks):04d}")
+    days = iter(range(10_000))
+    from datetime import date as _date, timedelta as _td
+    monkeypatch.setattr(sync_mod, "local_today",
+                        lambda: (_date(2026, 1, 5) + _td(days=7 * next(days))).isoformat())
 
 
 @pytest.fixture
@@ -134,18 +138,18 @@ def test_metadata_change_alone_publishes_a_new_version(env):
     assert second["previous_version"] == first["data_version"]
 
 
-def test_gone_annotation_leaves_the_index_at_once_and_its_shard_after_four_syncs(env):
+def test_gone_annotation_leaves_the_index_at_once_and_its_shard_after_four_weeks(env):
     work, _ = env
     first, _ = run_sync(env, ["a0", "a1"])
     gone, _ = run_sync(env, ["a0"])
     assert gone["outcome"] == "published" and served_ids(work) == {"a0"}
     assert versions(work) == sorted([f"v{first['data_version']}", f"v{gone['data_version']}"])
-    for week in (2, 3):
+    for week in (2, 3, 4):                                   # 7, 14 and 21 days after: kept
         assert run_sync(env, ["a0"])[0]["outcome"] == "unchanged"
         assert manifest(work).execute(
             "SELECT missing_syncs FROM annotation WHERE annotation_id='a1'").fetchone()[0] == week
     assert (work / "per_gff" / "a1" / "genes.sqlite").is_file()
-    fourth, _ = run_sync(env, ["a0"])
+    fourth, _ = run_sync(env, ["a0"])                        # 28 days after the first miss
     assert fourth["removed_shards"] == ["a1"] and fourth["outcome"] == "unchanged"
     assert not (work / "per_gff" / "a1").exists()
     m = manifest(work)
@@ -164,6 +168,7 @@ def test_retries_in_one_week_count_absence_once(env, monkeypatch):
     work, _ = env
     run_sync(env, ["a0", "a1"])
     monkeypatch.setattr(sync_mod, "iso_week", lambda t=None: "2026-W50")
+    monkeypatch.setattr(sync_mod, "local_today", lambda: "2026-12-08")
     for _ in range(5):                                       # failed-sync retries, manual runs
         rep = run_sync(env, ["a0"])[0]
         assert rep["absent_annotations"] == 1 and rep.get("removed_shards", []) == []
@@ -804,3 +809,19 @@ def test_a_large_drop_stays_reported_until_a_run_publishes_it(tmp_path):
     assert status["large_drop"] == {"removed": 7, "previous": 10}
     later, _ = run_sync(env, ids[:3])
     assert "large_drop" not in later
+
+
+def test_daily_syncs_keep_a_missing_shard_for_28_days(env, monkeypatch):
+    """Daily syncs from a Sunday: the week boundary must not shorten the grace (was 15 days)."""
+    from datetime import date as _date, timedelta as _td
+    work, _ = env
+    day = {"d": _date(2026, 12, 12)}                         # a Saturday, with both annotations
+    monkeypatch.setattr(sync_mod, "local_today", lambda: day["d"].isoformat())
+    monkeypatch.setattr(sync_mod, "iso_week",
+                        lambda t=None: "%d-W%02d" % day["d"].isocalendar()[:2])
+    run_sync(env, ["a0", "a1"])
+    for n in range(1, 30):                                   # first sync without a1: Sun 13 Dec
+        day["d"] = _date(2026, 12, 12) + _td(days=n)
+        rep = run_sync(env, ["a0"])[0]
+        assert rep["removed_shards"] == ([] if n < 29 else ["a1"]), (day["d"], rep["removed_shards"])
+    assert day["d"] == _date(2027, 1, 10)                    # 28 days after 13 Dec

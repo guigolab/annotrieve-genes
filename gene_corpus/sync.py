@@ -43,7 +43,8 @@ open directly in the API. Steps of one sync, each logged to stderr:
               A complete ``v<data_version>`` of an earlier sync (back to an earlier catalogue)
               is published again without a rebuild.
 7. publish    Check the three files agree, then switch ``serve/current`` once.
-8. cleanup    Shard files missing for ``--remove-after`` weeks in a row (default 4) are deleted and
+8. cleanup    Shard files missing for ``--remove-after`` weeks (default 4: 28 days since the first
+              sync without them) are deleted and
               their rows marked ``removed`` (the ordinal is kept). After a publish, version
               directories other than the new current and the one it replaced are deleted.
 
@@ -273,6 +274,11 @@ def remove_building_files(out_dir: Path) -> list[str]:
     return gone
 
 
+def local_today() -> str:
+    """``2026-12-07``: the day a sync records absence on (``missing_since``)."""
+    return time.strftime("%Y-%m-%d")
+
+
 def iso_week(t: float | None = None) -> str:
     """``2026-W50``: absence is counted at most once per week, however many syncs run in it."""
     y, w, _ = datetime.fromtimestamp(time.time() if t is None else t, timezone.utc).isocalendar()
@@ -280,10 +286,10 @@ def iso_week(t: float | None = None) -> str:
 
 
 def record_absence(conn: sqlite3.Connection, today: str, week: str | None = None) -> int:
-    """Count one more week without each annotation the catalogue lacks; return how many lack it.
-
-    Retries and manual runs in the same week count once, so ``--remove-after`` is a number of
-    weeks, not of runs."""
+    """Count one more week without each annotation the catalogue lacks (``missing_syncs``, for
+    the logs: the daily syncs, retries and manual runs of a week count once) and keep the day
+    the first sync missed it (``missing_since``, which the shard removal goes by); return how
+    many lack it."""
     week = week or iso_week()
     conn.execute("UPDATE annotation SET missing_syncs = 0, missing_since = NULL, "
                  "missing_week = NULL WHERE in_catalogue = 1")
@@ -298,14 +304,17 @@ def record_absence(conn: sqlite3.Connection, today: str, week: str | None = None
 
 
 def remove_absent_shards(conn: sqlite3.Connection, per_gff: Path, remove_after: int,
-                         errors: list[str] | None = None) -> list[str]:
-    """Delete the shards missing for ``remove_after`` weeks in a row; mark the rows removed.
+                         errors: list[str] | None = None, today: str | None = None) -> list[str]:
+    """Delete the shards of annotations missing for ``remove_after`` whole weeks: the first sync
+    without one was at least ``7 * remove_after`` days before ``today``. Mark the rows removed.
     A shard that cannot be deleted is left as it is (tried again at the next sync) and noted in
     ``errors``."""
     removed = []
     rows = conn.execute(
         "SELECT ord, annotation_id FROM annotation WHERE in_catalogue = 0 AND status != ? "
-        "AND missing_syncs >= ? ORDER BY ord", (STATUS_REMOVED, remove_after)).fetchall()
+        "AND missing_since IS NOT NULL AND julianday(?) - julianday(missing_since) >= ? "
+        "ORDER BY ord",
+        (STATUS_REMOVED, today or local_today(), 7 * remove_after)).fetchall()
     root = per_gff.resolve()
     for ord_, aid in rows:
         d = shard_dir(per_gff, aid)
@@ -459,8 +468,8 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         step("absence")
         conn = open_manifest(manifest)
         try:
-            report["absent_annotations"] = record_absence(conn, time.strftime("%Y-%m-%d"),
-                                                          iso_week())
+            today = local_today()
+            report["absent_annotations"] = record_absence(conn, today, iso_week())
         finally:
             conn.close()
 
@@ -534,7 +543,7 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
                     conn.execute("DELETE FROM meta WHERE key = ?", (META_PENDING_DROP,))
                     conn.commit()
                 report["removed_shards"] = remove_absent_shards(conn, per_gff, args.remove_after,
-                                                                warnings)
+                                                                warnings, today)
             finally:
                 conn.close()
             # Only after a publish: an unchanged sync keeps the version a rollback would use.
@@ -808,7 +817,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="use a saved report instead of fetching one (testing, replays)")
     ap.add_argument("--timeout", type=float, default=600.0, help="report download timeout (s)")
     ap.add_argument("--remove-after", type=int, default=4,
-                    help="delete a shard after this many weeks in a row without it (default 4)")
+                    help="delete a shard once its annotation has been missing this many weeks: "
+                         "7 x N days since the first sync without it (default 4, 28 days)")
     ap.add_argument("--warn-drop", type=float, default=0.10,
                     help="warn (in sync_status.json) when the report lost more than this "
                          "share of the previous report's annotations; the drop is mirrored all "
