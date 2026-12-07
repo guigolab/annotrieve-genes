@@ -1,7 +1,7 @@
 # Project rules
 
 ## Memory budget
-- Never load large data into RAM. Total use for any script or service step must stay **under about 2 GB**, summed over all parallel workers.
+- Never load large data into RAM. Budgets, summed over all parallel workers: the **API container under 3 GB** in total (both gunicorn workers, `/dev/shm`, child processes); **any job step** (sync step, build, harvest, script) **under about 2 GB**.
 - If a design needs more, choose another strategy instead: streaming with cursors and generators, SQLite scratch tables, external merge sort, smaller batches, fewer workers.
 - No `fetchall()` or full in-memory sets/lists over shard-sized or corpus-sized data. Verification code follows the same rule.
 - Scratch and temp files go on the NFS work area, never on local disk.

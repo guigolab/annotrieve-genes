@@ -38,9 +38,11 @@ services:
     # get up to gunicorn's --graceful-timeout (50 s). Docker's default 10 s would kill them first.
     stop_grace_period: 60s
     # Hard memory limit for the whole container (both workers, /dev/shm and child processes);
-    # memswap_limit equal to mem_limit = no swap.
-    mem_limit: 2g
-    memswap_limit: 2g
+    # memswap_limit equal to mem_limit = no swap. 3 GB for the API (CLAUDE.md); worst case:
+    # /dev/shm index copies ~0.6 GB, GFF indexes 3 x 256 MB per worker (shared with the
+    # requests that read GFFs) + gffread 4 x 128 MB, two batches of sequence per download.
+    mem_limit: 3g
+    memswap_limit: 3g
     # /dev/shm holds the search index copy (310 MB; room for two during a data-version switch).
     shm_size: 1g
     # Container logs are kept on local disk: at most 3 x 10 MB.
@@ -116,7 +118,7 @@ services:
     working_dir: /home/appuser
     command: ["python", "-m", "gene_corpus.sync", "--weekly",
               "--work-dir", "/data/gene_corpus", "--files-root", "/data/annotations"]
-    # Memory budget of every build step (CLAUDE.md); steps run one at a time.
+    # Memory budget of every build step (CLAUDE.md: 2 GB per job step); steps run one at a time.
     mem_limit: 2g
     memswap_limit: 2g
     # A stopped sync removes its half-built version (GBs on NFS) before exiting.
