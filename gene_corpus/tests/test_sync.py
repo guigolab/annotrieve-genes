@@ -240,6 +240,50 @@ def test_a_lost_shard_or_sidecar_is_rebuilt(env):
     assert rep["outcome"] in ("published", "unchanged") and served_ids(work) == {"a0", "a1"}
 
 
+def named_ids(work):
+    c = sqlite3.connect(work / "serve" / "current" / "presence.sqlite")
+    return {a for (a,) in c.execute(
+        "SELECT a.annotation_id FROM annotation a JOIN named n ON n.ord = a.ord")}
+
+
+def test_a_sidecar_whose_result_was_lost_still_serves_its_names(env):
+    from gene_corpus.sql.per_gff import shard_sqlite_path
+    from gene_corpus.sql.sidecar import write_sidecar
+    work, _ = env
+    run_sync(env, ["a0", "a1"])
+    shard(work / "per_gff", "a2")
+    write_sidecar(shard_sqlite_path(work / "per_gff", "a2"))   # written; manifest commit lost
+    assert run_sync(env, ["a0", "a1", "a2"])[0]["outcome"] == "published"
+    row = manifest(work).execute("SELECT status, shard_fingerprint IS NOT NULL, n_name_rows "
+                                 "FROM annotation WHERE annotation_id='a2'").fetchone()
+    assert row == ("indexed", 1, 2)
+    assert "a2" in named_ids(work)
+
+
+def test_an_indexed_row_without_counts_is_healed_by_the_next_sync(env):
+    work, _ = env
+    run_sync(env, ["a0", "a1"])
+    m = manifest(work)                             # what an older run left behind
+    m.execute("UPDATE annotation SET shard_fingerprint=NULL, sidecar_fingerprint=NULL, "
+              "n_name_rows=NULL WHERE annotation_id='a1'")
+    m.commit()
+    rep = run_sync(env, ["a0", "a1"])[0]
+    assert rep["sidecars"]["requested"] == 1 and rep["outcome"] in ("published", "unchanged")
+    assert named_ids(work) == {"a0", "a1"}
+
+
+def test_the_build_refuses_an_indexed_row_without_counts(env, tmp_path):
+    from gene_corpus.sql.presence_from_sidecars import BuildError, build_from_sidecars
+    work, _ = env
+    run_sync(env, ["a0", "a1"])
+    m = manifest(work)
+    m.execute("UPDATE annotation SET n_name_rows=NULL WHERE annotation_id='a1'")
+    m.commit()
+    with pytest.raises(BuildError, match="a1"):
+        build_from_sidecars(work / "serve" / "manifest.sqlite", work / "per_gff",
+                            tmp_path / "p.sqlite", tmp_dir=tmp_path / "t")
+
+
 def test_any_exception_fails_cleanly(env):
     work, _ = env
     first, _ = run_sync(env, ["a0", "a1"])

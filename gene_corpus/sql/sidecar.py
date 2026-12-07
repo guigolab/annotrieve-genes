@@ -389,6 +389,35 @@ def iter_genes(path: Path) -> Iterator[tuple]:
             )
 
 
+def existing_info(shard_path: Path, sidecar_path: Path | None = None) -> SidecarInfo:
+    """Summary of a sidecar that is already up to date, read from its header (no rewrite).
+
+    The manifest needs the same fingerprints and counts whether the sidecar was written now or
+    in an earlier run whose result was lost.
+    """
+    shard_path = Path(shard_path)
+    sidecar_path = Path(sidecar_path) if sidecar_path else sidecar_path_for(shard_path)
+    header = read_header(sidecar_path)
+    try:
+        counts = {k: int(header[k]) for k in ("n_genes", "n_genes_named", "n_name_rows",
+                                               "n_distinct_names", "n_casefold_changed",
+                                               "n_skipped_names")}
+    except (KeyError, ValueError) as exc:
+        raise SidecarError(f"sidecar header lacks counts in {sidecar_path}: {exc}") from exc
+    meta = {k: header.get(k, "") for k in ("annotation_id", "taxid", "assembly_accession",
+                                           "organism_name", "source_database",
+                                           "source_provider", "gff_path")}
+    return SidecarInfo(
+        annotation_id=header.get("annotation_id", ""),
+        path=sidecar_path,
+        shard_fingerprint=header.get("shard_fingerprint", ""),
+        sidecar_fingerprint=_sha256_file(sidecar_path),
+        size_bytes=sidecar_path.stat().st_size,
+        meta=meta,
+        **counts,
+    )
+
+
 def is_stale(shard_path: Path, sidecar_path: Path | None = None) -> bool:
     """True when the sidecar is missing, unreadable or built from another shard state."""
     shard_path = Path(shard_path)

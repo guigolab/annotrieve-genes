@@ -150,20 +150,24 @@ def plan_shards(conn: sqlite3.Connection, per_gff: Path) -> tuple[list[str], lis
     """
     For every catalogue annotation of an indexed source: ``(to_harvest, to_sidecar)``.
     ``to_harvest``: its shard file is missing. ``to_sidecar``: it has a shard but no manifest
-    row, a row that is not ``indexed``, or an ``indexed`` row without a sidecar file. One or
-    two ``stat`` calls per annotation; the lists hold ids only.
+    row, a row that is not ``indexed``, or an ``indexed`` row without a sidecar file or without
+    its fingerprints and name count (an older run marked it indexed but lost its result). One
+    or two ``stat`` calls per annotation; the lists hold ids only.
     """
     to_harvest: list[str] = []
     to_sidecar: list[str] = []
-    for aid, database, status in conn.execute(
-            "SELECT c.annotation_id, c.database, a.status FROM catalogue c "
+    for aid, database, status, complete in conn.execute(
+            "SELECT c.annotation_id, c.database, a.status, "
+            "a.shard_fingerprint IS NOT NULL AND a.sidecar_fingerprint IS NOT NULL "
+            "AND a.n_name_rows IS NOT NULL FROM catalogue c "
             "LEFT JOIN annotation a USING (annotation_id) ORDER BY c.annotation_id"):
         if classify_source(database) is not None or status == STATUS_SKIPPED_COMMUNITY:
             continue
         shard = shard_sqlite_path(per_gff, aid)
         if not shard.is_file():
             to_harvest.append(aid)
-        elif status != STATUS_INDEXED or not sidecar_path_for(shard).is_file():
+        elif (status != STATUS_INDEXED or not complete
+              or not sidecar_path_for(shard).is_file()):
             to_sidecar.append(aid)
     return to_harvest, to_sidecar
 

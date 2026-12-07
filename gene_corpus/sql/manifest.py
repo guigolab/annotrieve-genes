@@ -28,6 +28,7 @@ from gene_corpus.sql.per_gff import SHARD_META_KEYS
 from gene_corpus.sql.sidecar import (
     SHARD_NAME,
     SidecarError,
+    existing_info,
     is_stale,
     sidecar_path_for,
     write_sidecar,
@@ -235,14 +236,18 @@ def work_shard(per_gff_root: str | Path, annotation_dir: str, force: bool = Fals
         if force or is_stale(shard_path, sidecar):
             info = write_sidecar(shard_path, sidecar)
             result["written"] = True
-            result["info"] = {
-                "shard_fingerprint": info.shard_fingerprint,
-                "sidecar_fingerprint": info.sidecar_fingerprint,
-                "n_genes": info.n_genes,
-                "n_genes_named": info.n_genes_named,
-                "n_name_rows": info.n_name_rows,
-                "size_bytes": info.size_bytes,
-            }
+        else:
+            # Up to date already (an earlier run wrote it but its result never reached the
+            # manifest): the row still needs the fingerprints and counts the build reads.
+            info = existing_info(shard_path, sidecar)
+        result["info"] = {
+            "shard_fingerprint": info.shard_fingerprint,
+            "sidecar_fingerprint": info.sidecar_fingerprint,
+            "n_genes": info.n_genes,
+            "n_genes_named": info.n_genes_named,
+            "n_name_rows": info.n_name_rows,
+            "size_bytes": info.size_bytes,
+        }
         result["status"] = STATUS_INDEXED
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"

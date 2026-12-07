@@ -192,6 +192,10 @@ def build_from_sidecars(
     for r in rows:
         if r[2] is None:
             raise BuildError(f"annotation {r[1]} has no taxid (run `catalogue`)")
+        if r[9] is None or r[10] is None or r[11] is None:
+            # Built anyway it would be served without its names, silently and for good.
+            raise BuildError(f"annotation {r[1]} is indexed but has no sidecar fingerprint or "
+                             "name count (run `sidecars` for it)")
     max_ord = max(r[0] for r in rows)
     data_version = input_fingerprint(manifest, rows, name_prefix=name_prefix,
                                      limit_annotations=limit_annotations)
