@@ -126,6 +126,11 @@ class GeneResolver:
                 return res.fail("index_too_large", f"the GFF index of this annotation is "
                                 f"{size_mb:.0f} MiB (limit {limit_mb:.0f} MiB)")
 
+        span = gene.end - gene.start + 1
+        if span > int(settings.SEQUENCES_MAX_GENE_SPAN_BP):
+            return res.fail("window_too_large", f"the gene spans {span} bp; genes over "
+                            f"{settings.SEQUENCES_MAX_GENE_SPAN_BP} bp are not read")
+
         try:
             region = (gene.start, gene.end)
             feats = load_features_from_lines(

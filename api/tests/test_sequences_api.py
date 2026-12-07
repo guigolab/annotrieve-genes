@@ -1134,3 +1134,19 @@ def test_plan_requests_read_through_the_shared_index_pool(seq_client, monkeypatc
         assert not t.is_alive()
         assert out["r"].status_code == 200, out["r"].text
         assert opened_by and all(c is held for c in opened_by)
+
+
+def test_a_gene_over_the_span_limit_is_skipped_before_its_gff_is_read(seq_client, monkeypatch):
+    from helpers.tabix_fetch import TabixCache
+    from settings import settings
+    client, _ = seq_client
+    monkeypatch.setattr(settings, "SEQUENCES_MAX_GENE_SPAN_BP", 50)         # gene 1 spans 51 bp
+
+    def no_fetch(self, *a, **kw):
+        raise AssertionError("GFF read for a gene over the span limit")
+
+    monkeypatch.setattr(TabixCache, "fetch", no_fetch)
+    plan = client.post("/transcripts", json=TP53).json()
+    assert plan["n_genes"] == 5 and plan["n_skipped"] == 5
+    assert {g["reason"] for g in plan["genes"]} == {"window_too_large"}
+    assert "spans 51 bp" in plan["genes"][0]["message"]

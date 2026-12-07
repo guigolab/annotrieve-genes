@@ -164,6 +164,9 @@ class Settings:
     # opening it needs about as much memory again (0 = no limit).
     SEQUENCES_MAX_INDEX_MB: float = _env_float("SEQUENCES_MAX_INDEX_MB", 256.0)
     SEQUENCES_MAX_WINDOW_BP: int = _env_int("SEQUENCES_MAX_WINDOW_BP", 5_000_000)
+    # A gene spanning more than this is skipped (window_too_large) before its GFF lines are read.
+    # Larger than the window: a long gene can still give a short transcript.
+    SEQUENCES_MAX_GENE_SPAN_BP: int = _env_int("SEQUENCES_MAX_GENE_SPAN_BP", 20_000_000)
     SEQUENCES_COALESCE_GAP_BP: int = _env_int("SEQUENCES_COALESCE_GAP_BP", 10_000)
     SEQUENCES_CACHE_MB: int = _env_int("SEQUENCES_CACHE_MB", 32)
     SEQUENCES_DEADLINE_S: float = _env_float("SEQUENCES_DEADLINE_S", 3600.0)
