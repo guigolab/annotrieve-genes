@@ -268,8 +268,11 @@ def record_absence(conn: sqlite3.Connection, today: str, week: str | None = None
                         (STATUS_REMOVED,)).fetchone()[0]
 
 
-def remove_absent_shards(conn: sqlite3.Connection, per_gff: Path, remove_after: int) -> list[str]:
-    """Delete the shards missing for ``remove_after`` weeks in a row; mark the rows removed."""
+def remove_absent_shards(conn: sqlite3.Connection, per_gff: Path, remove_after: int,
+                         errors: list[str] | None = None) -> list[str]:
+    """Delete the shards missing for ``remove_after`` weeks in a row; mark the rows removed.
+    A shard that cannot be deleted is left as it is (tried again next week) and noted in
+    ``errors``."""
     removed = []
     rows = conn.execute(
         "SELECT ord, annotation_id FROM annotation WHERE in_catalogue = 0 AND status != ? "
@@ -281,7 +284,13 @@ def remove_absent_shards(conn: sqlite3.Connection, per_gff: Path, remove_after: 
             _log(f"not removing {d}: not a plain directory under {per_gff}")
             continue
         if d.is_dir():
-            shutil.rmtree(d)
+            try:
+                shutil.rmtree(d)
+            except OSError as exc:
+                if errors is None:
+                    raise
+                errors.append(f"shard {aid}: {exc}")
+                continue
         conn.execute("UPDATE annotation SET status = ?, shard_fingerprint = NULL, "
                      "sidecar_fingerprint = NULL WHERE ord = ?", (STATUS_REMOVED, ord_))
         removed.append(aid)
@@ -289,13 +298,21 @@ def remove_absent_shards(conn: sqlite3.Connection, per_gff: Path, remove_after: 
     return removed
 
 
-def prune_versions(out_dir: Path, keep: set[str]) -> list[str]:
-    """Delete ``v<16 hex>`` directories whose names are not in ``keep``."""
+def prune_versions(out_dir: Path, keep: set[str], errors: list[str] | None = None) -> list[str]:
+    """Delete ``v<16 hex>`` directories whose names are not in ``keep``. One that cannot be
+    deleted (say NFS ``.nfs*`` files of a database the API still has open) is noted in
+    ``errors`` and tried again at the next publish."""
     gone = []
     for d in sorted(out_dir.iterdir()):
         if d.name in keep or d.is_symlink() or not d.is_dir() or not VERSION_DIR_RE.match(d.name):
             continue
-        shutil.rmtree(d)
+        try:
+            shutil.rmtree(d)
+        except OSError as exc:
+            if errors is None:
+                raise
+            errors.append(f"version {d.name}: {exc}")
+            continue
         gone.append(d.name)
     return gone
 
@@ -443,17 +460,31 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
             _log(f"published v{dv} ({meta['n_annotations']} annotations); was "
                  f"{live.name if live else 'nothing'}")
 
-        # 8. cleanup
+        # 8. cleanup. The new version is live already: a failure here is a warning, not a
+        # failed sync (what is left is tried again next time).
         step("cleanup")
-        conn = open_manifest(manifest)
+        warnings: list[str] = []
+        report["removed_shards"], report["removed_versions"] = [], []
         try:
-            report["removed_shards"] = remove_absent_shards(conn, per_gff, args.remove_after)
-        finally:
-            conn.close()
+            conn = open_manifest(manifest)
+            try:
+                report["removed_shards"] = remove_absent_shards(conn, per_gff, args.remove_after,
+                                                                warnings)
+            finally:
+                conn.close()
+        except (OSError, sqlite3.Error) as exc:
+            warnings.append(f"shard removal: {type(exc).__name__}: {exc}")
         # Only after a publish: an unchanged week keeps the version a rollback would use.
-        report["removed_versions"] = (
-            prune_versions(out_dir, {f"v{dv}"} | ({live.name} if live else set()))
-            if report["outcome"] == "published" else [])
+        if report["outcome"] == "published":
+            try:
+                report["removed_versions"] = prune_versions(
+                    out_dir, {f"v{dv}"} | ({live.name} if live else set()), warnings)
+            except OSError as exc:
+                warnings.append(f"version pruning: {type(exc).__name__}: {exc}")
+        if warnings:
+            report["warnings"] = warnings
+            for w_ in warnings:
+                _log(f"cleanup warning: {w_}")
         _log(f"cleanup: {len(report['removed_shards'])} shards, versions {report['removed_versions'] or 'none'}")
     except (Exception, KeyboardInterrupt) as exc:   # any failure: report it, clean up, exit 1
         report["outcome"] = "failed"
@@ -479,7 +510,8 @@ def sync(args, run: Callable[[str, list[str]], int] = run_module) -> dict:
         _write_json(sync_dir / f"{stamp}.json", report)
         _keep_last_reports(sync_dir, args.keep_reports)
         status = {k: report.get(k) for k in ("started_at", "finished_at", "outcome", "failed_step",
-                                               "error", "data_version", "previous_version")}
+                                               "error", "warnings", "data_version",
+                                               "previous_version")}
         if "catalogue" in report:
             status["catalogue"] = {k: report["catalogue"][k] for k in ("rows", "added", "removed", "changed")}
         _write_json(out_dir / STATUS_FILE, status)

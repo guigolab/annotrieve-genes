@@ -358,6 +358,8 @@ One run, under a lock (`--lock-file`, default `/tmp/annotrieve-xrefs-sync.lock`;
 
 An annotation that leaves the catalogue is out of the index at the next publish. Only its files wait the 4 weeks.
 
+A cleanup error after a publish (a version directory still held open on NFS, say) does not fail the sync. The outcome stays `published`, the error is listed under `warnings` in the run's report and `sync_status.json`, and what was left is deleted at the next cleanup.
+
 Any failure (an error, `docker stop`, Ctrl-C) leaves `current` as it was, deletes the staged directory and any half-written build files, and exits 1. Each step runs in a process group of its own: a stop asks the running step to stop (SIGINT, so its own clean-up runs), waits up to 2 minutes, then kills what is left of it, pool workers included. A sync starts by emptying `serve/tmp`, where a killed step may have left scratch runs. Each run writes `serve/sync/<UTC time>.json` (the last 26 are kept) and `serve/sync_status.json`, which `/health` shows as `sync`.
 
 The heavy steps run as child processes, one at a time, each within the memory budget. The largest peaks seen in production are `loci` at about 660 MB, harvest at about 550 MB and `loci-ref` at about 160 MB. The container is capped at 2 GB (`mem_limit`).

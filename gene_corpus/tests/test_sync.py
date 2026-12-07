@@ -595,3 +595,26 @@ def test_a_sync_clears_scratch_left_by_a_killed_step(env):
     rep, _ = run_sync(env, ["a0", "a1"])
     assert rep["outcome"] == "published"
     assert not (scratch / "presence-runs-abc").exists() and not (scratch / "x.names.sqlite").exists()
+
+
+def test_a_cleanup_error_after_publish_is_a_warning_and_is_retried(env, monkeypatch):
+    work, _ = env
+    seen = [run_sync(env, ids)[0]["data_version"] for ids in (["a0", "a1"], ["a0"])]
+    real = sync_mod.shutil.rmtree
+
+    def busy(path, *a, **kw):
+        if Path(path).name.startswith("v"):
+            raise OSError(16, "Device or resource busy", str(path))
+        return real(path, *a, **kw)
+
+    monkeypatch.setattr(sync_mod.shutil, "rmtree", busy)
+    rep, _ = run_sync(env, ["a0", "a1", "a2"])
+    assert rep["outcome"] == "published", rep
+    assert rep["removed_versions"] == [] and "Device or resource busy" in rep["warnings"][0]
+    assert f"v{seen[0]}" in versions(work)                          # left for the next publish
+    status = json.loads((work / "serve" / "sync_status.json").read_text())
+    assert status["outcome"] == "published" and status["warnings"]
+    monkeypatch.setattr(sync_mod.shutil, "rmtree", real)
+    later, _ = run_sync(env, ["a0"])
+    assert later["outcome"] == "published" and f"v{seen[0]}" in later["removed_versions"]
+    assert "warnings" not in later
