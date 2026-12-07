@@ -35,7 +35,7 @@ from services.seq_results import (
     admission_lock,
     admit,
     check_active,
-    entries,
+    recent_entries,
     lane_of,
     max_active,
     move_to_own_key,
@@ -247,7 +247,7 @@ def get_download_quota(request: Request):
     quota."""
     owner = owner_key(client_ip(request))
     q = quota_status(owner)
-    ents = entries()
+    ents = recent_entries()
     return {**q, "active": active_downloads(owner, SERVER, ents), "max_active": max_active(SERVER),
             "free_max_genes": int(settings.DOWNLOADS_FREE_MAX_GENES),
             "requests_per_s": _rate(get_ncbi_client()), "slots": int(settings.DOWNLOADS_SERVER_SLOTS),

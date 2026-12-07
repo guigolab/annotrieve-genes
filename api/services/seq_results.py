@@ -82,6 +82,7 @@ def write_status(result_id: str, *, create: bool = False, **fields) -> dict:
     cur.update(fields)
     cur["updated"] = time.time()
     _write_atomic(d / "status.json", json.dumps(cur))
+    forget_snapshot()
     return cur
 
 
@@ -111,6 +112,7 @@ def lane_of(status: dict | None) -> str:
 def remove(result_id: str) -> None:
     seq_keys.drop(result_id)
     shutil.rmtree(result_dir(result_id), ignore_errors=True)
+    forget_snapshot()
 
 
 def mark_downloaded(result_id: str) -> None:
@@ -185,6 +187,8 @@ def purge_expired() -> int:
             shutil.rmtree(d, ignore_errors=True)
             removed += 1
     _drop_unused_keys()
+    if removed:
+        forget_snapshot()
     return removed
 
 
@@ -210,11 +214,40 @@ class Refused(Exception):
 
 
 def entries() -> list[tuple[Path, dict | None]]:
+    """Every download folder with its status, read now (one NFS read per download)."""
     out = []
     for d in results_root().iterdir():
         if d.is_dir() and valid_id(d.name):
             out.append((d, read_status(d.name)))
     return out
+
+
+SNAPSHOT_MAX_AGE_S = 1.0
+_snapshot: tuple[float, Path, list] | None = None
+_snapshot_lock = threading.Lock()
+
+
+def forget_snapshot() -> None:
+    """A change made by this process: the next ``recent_entries`` reads again (changes made by
+    the other workers show within ``SNAPSHOT_MAX_AGE_S``)."""
+    global _snapshot
+    _snapshot = None
+
+
+def recent_entries(max_age_s: float | None = None) -> list[tuple[Path, dict | None]]:
+    """``entries()`` at most ``max_age_s`` old, shared by this process's requests. For what is
+    only shown (queue position while polling, the quota page): never for admission or the runner,
+    which decide on what they read."""
+    global _snapshot
+    max_age_s = SNAPSHOT_MAX_AGE_S if max_age_s is None else max_age_s
+    root = results_root()
+    with _snapshot_lock:
+        snap = _snapshot
+        if snap is not None and snap[1] == root and time.monotonic() - snap[0] <= max_age_s:
+            return snap[2]
+        ents = entries()
+        _snapshot = (time.monotonic(), root, ents)
+        return ents
 
 
 def queue_position(result_id: str) -> int | None:
@@ -225,7 +258,7 @@ def queue_position(result_id: str) -> int | None:
     usage = _usage_cache()
     mine = (_pick_key(me, result_id, usage), result_id)
     # Counted, not looked up: the runner may start this download while the others are being read.
-    return 1 + sum((_pick_key(st, d.name, usage), d.name) < mine for d, st in entries()
+    return 1 + sum((_pick_key(st, d.name, usage), d.name) < mine for d, st in recent_entries()
                    if st and st.get("state") == "queued" and lane_of(st) == lane_of(me))
 
 
@@ -351,16 +384,17 @@ def running_ids() -> list[str]:
 
 
 def next_queued(exclude: Collection[str] = (), lane: str | None = None,
-                busy_keys: Collection[str] = ()) -> str | None:
+                busy_keys: Collection[str] = (), ents=None) -> str | None:
     """The queued download to run next, skipping the ids in ``exclude``; with ``lane``, of that
     group of slots only; never one whose key (``busy_keys``) is already running a download.
 
     Fair order: the client that used the least runner time recently goes first; among equals the
     lowest ``seq`` (oldest). With ``DOWNLOADS_FAIR_WINDOW_S`` = 0 it is plain oldest first.
+    ``ents``: a scan the caller already made (``claim`` checks the chosen one again).
     """
     usage = _usage_cache()
     best: tuple | None = None
-    for d, st in entries():
+    for d, st in (entries() if ents is None else ents):
         if (st and st.get("state") == "queued" and d.name not in exclude
                 and (lane is None or lane_of(st) == lane)
                 and not (st.get("key_id") and st["key_id"] in busy_keys)):

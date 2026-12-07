@@ -44,6 +44,7 @@ from services.seq_results import (
     Gone,
     USER_KEY,
     admission_lock,
+    entries,
     fasta_path,
     lane_of,
     next_queued,
@@ -332,12 +333,16 @@ def _fill(running: dict[str, _Running], stoppable: bool, finished: threading.Eve
           passed: set[str]) -> int:
     """Start queued downloads while their group has a free slot; returns how many were started."""
     started = 0
+    ents = None           # one scan of the queue for this pass (it reads every status on NFS)
     for lane in (SERVER, USER_KEY):
         while sum(r.lane == lane for r in running.values()) < _slots(lane):
             if stoppable and _stop.is_set():
                 return started
+            if ents is None:
+                ents = entries()
             busy = {r.key_id for r in running.values() if r.key_id}
-            rid = next_queued(exclude=_held() | passed | set(running), lane=lane, busy_keys=busy)
+            rid = next_queued(exclude=_held() | passed | set(running), lane=lane, busy_keys=busy,
+                              ents=ents)
             if rid is None:
                 break
             try:

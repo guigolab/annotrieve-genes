@@ -1193,3 +1193,40 @@ def test_the_count_budget_also_bounds_the_wait_for_an_open_index(seq_client, mon
         took = time.monotonic() - t0
     assert est["n_sequences"] is None and "stopped after 0.3 s" in est["note"]
     assert 0.25 <= took < 5
+
+
+def test_polling_reuses_one_queue_scan_per_second_and_a_runner_pass_scans_once(
+        seq_client, monkeypatch):
+    import threading as _t
+
+    from services import seq_results, seq_runner
+    from services.seq_runner import stop_runner
+    from settings import settings
+    client, _ = seq_client
+    monkeypatch.setattr(settings, "SEQUENCES_IP_MAX_ACTIVE", 10)
+    stop_runner()
+    ids = [client.post("/downloads", json={**TP53, "max_genes": n}).json()["id"] for n in (5, 6, 7)]
+    scans = []
+    real = seq_results.entries
+
+    def counted():
+        scans.append(1)
+        return real()
+
+    monkeypatch.setattr(seq_results, "entries", counted)
+    monkeypatch.setattr(seq_runner, "entries", counted)
+    seq_results._snapshot = None
+    positions = [client.get(f"/downloads/{i}").json()["queue_position"] for i in ids * 3]
+    assert positions == [1, 2, 3] * 3 and len(scans) == 1          # nine polls, one scan
+    seq_results._snapshot = None
+    client.get(f"/downloads/{ids[0]}")
+    time.sleep(seq_results.SNAPSHOT_MAX_AGE_S + 0.05)
+    client.get(f"/downloads/{ids[0]}")
+    assert len(scans) == 3                                           # stale after a second
+
+    scans.clear()
+    monkeypatch.setattr(seq_runner, "_slots", lambda lane: 2 if lane == seq_results.SERVER else 0)
+    monkeypatch.setattr(seq_runner, "_run_one", lambda *a: None)    # start nothing for real
+    running: dict = {}
+    assert seq_runner._fill(running, False, _t.Event(), set()) == 2
+    assert sorted(running) == sorted(ids[:2]) and len(scans) == 1  # two starts, one scan
