@@ -4,7 +4,7 @@ Search [Annotrieve](https://genome.crg.es/annotrieve) annotations by **gene name
 
 **Base URL:** `https://genome.crg.es/annotrieve-genes/api/v1`
 
-The service was called annotrieve-xrefs. Its former base URL, `https://genome.crg.es/annotrieve-xrefs/api/v1`, still answers the same way during the beta and will be removed after it.
+The service was called annotrieve-xrefs; its former base URL `/annotrieve-xrefs/api/v1` is no longer served.
 
 This service is a sidecar to Annotrieve. Annotrieve owns the main annotation catalogue; this API owns **name → annotation** presence search and per-annotation gene/xref drill-in. It is not a replacement for NCBI Gene or Ensembl.
 
@@ -403,7 +403,7 @@ docker compose -f docker-compose-dev.yml up --build
 ```
 
 - API: [http://localhost:5003](http://localhost:5003)
-- Via nginx: [http://localhost:95/annotrieve-genes/api/v1](http://localhost:95/annotrieve-genes/api/v1) (also at the former `/annotrieve-xrefs/api/v1`)
+- Via nginx: [http://localhost:95/annotrieve-genes/api/v1](http://localhost:95/annotrieve-genes/api/v1)
 
 
 

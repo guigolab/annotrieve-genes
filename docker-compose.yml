@@ -14,9 +14,8 @@ services:
     labels:
       - "traefik.enable=true"
       # Higher priority than Annotrieve's PathPrefix(`/annotrieve`) so this
-      # path is not swallowed by the shorter prefix. /annotrieve-xrefs is the
-      # service's former name, kept as an alias during the beta.
-      - "traefik.http.routers.annotrieve-genes-nginx.rule=(Host(`genome.crg.es`) || Host(`genome.crg.cat`) || Host(`genome.crg.eu`)) && (PathPrefix(`/annotrieve-genes`) || PathPrefix(`/annotrieve-xrefs`))"
+      # path is not swallowed by the shorter prefix.
+      - "traefik.http.routers.annotrieve-genes-nginx.rule=(Host(`genome.crg.es`) || Host(`genome.crg.cat`) || Host(`genome.crg.eu`)) && PathPrefix(`/annotrieve-genes`)"
       - "traefik.http.routers.annotrieve-genes-nginx.priority=100"
       - "traefik.http.routers.annotrieve-genes-nginx.tls=true"
       - "traefik.http.routers.annotrieve-genes-nginx.entrypoints=web_https"

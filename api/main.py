@@ -143,9 +143,9 @@ def create_app() -> FastAPI:
         ],
         version="1.1.0",
         lifespan=lifespan,
-        # Behind nginx the API lives under a path prefix (/annotrieve-genes/api/v1, or its alias
-        # /annotrieve-xrefs/api/v1) that it never sees. A relative server resolves against the
-        # schema's own URL, so "Try it out" calls the prefix the docs were opened under.
+        # Behind nginx the API lives under a path prefix (/annotrieve-genes/api/v1) that it never
+        # sees. A relative server resolves against the schema's own URL, so "Try it out" calls the
+        # prefix the docs were opened under.
         servers=[{"url": "."}],
         # Built-in docs load the schema from "/openapi.json", the host root: replaced below.
         docs_url=None,
