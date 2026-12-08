@@ -301,7 +301,7 @@ class NcbiEutilsClient:
         key = (settings.NCBI_API_KEY or "").strip()
         self._api_key = key or None
         self._email = (settings.NCBI_EMAIL or "").strip() or "annotrieve-xrefs@crg.eu"
-        self._tool = (settings.NCBI_TOOL or "").strip() or "annotrieve-xrefs"
+        self._tool = (settings.NCBI_TOOL or "").strip() or "annotrieve-genes"
         rate = rate_per_sec if rate_per_sec is not None else _default_rate()
         # An explicit rate is a local limit (tests, scripts); the service uses the shared budget.
         self._state_file: Path | None = None

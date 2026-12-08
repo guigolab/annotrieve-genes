@@ -1,4 +1,4 @@
-"""Shared HTTP error body shape for the annotrieve-xrefs API."""
+"""Shared HTTP error body shape for the annotrieve-genes API."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any

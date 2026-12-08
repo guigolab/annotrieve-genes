@@ -1,4 +1,4 @@
-"""Annotrieve-xrefs FastAPI application."""
+"""Annotrieve-genes FastAPI application."""
 from __future__ import annotations
 
 import logging
@@ -118,7 +118,7 @@ def _compact_validation_errors(exc: RequestValidationError) -> list[dict]:
 def create_app() -> FastAPI:
     configure_logging()
     app = FastAPI(
-        title="Annotrieve xrefs",
+        title="Annotrieve genes",
         description=(
             "From gene names to annotations, gene coordinates and sequences.\n\n"
             "- **search**: `/names` (prefix discovery), `/hits` (which annotations contain "

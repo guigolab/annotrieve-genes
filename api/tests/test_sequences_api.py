@@ -467,10 +467,10 @@ def test_missing_ref_index_is_a_clear_503_for_loci_mode_only(seq_client):
 def test_links_use_the_public_base_url_behind_a_proxy(seq_client):
     import settings as settings_mod
     client, _ = seq_client
-    settings_mod.settings.PUBLIC_BASE_URL = "https://example.org/annotrieve-xrefs/api/v1/"
+    settings_mod.settings.PUBLIC_BASE_URL = "https://example.org/annotrieve-genes/api/v1/"
     try:
         r = client.post("/downloads", json=TP53)
-        base = "https://example.org/annotrieve-xrefs/api/v1/downloads/"
+        base = "https://example.org/annotrieve-genes/api/v1/downloads/"
         assert r.headers["Location"] == base + r.json()["id"]
         assert r.json()["links"]["self"] == base + r.json()["id"]
     finally:

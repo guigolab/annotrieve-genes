@@ -1,4 +1,4 @@
-"""Runtime settings for the annotrieve-xrefs API."""
+"""Runtime settings for the annotrieve-genes API."""
 from __future__ import annotations
 
 import os
@@ -81,7 +81,7 @@ class Settings:
     # NCBI E-utilities (key from .env only — never compose literals).
     NCBI_API_KEY: str = os.getenv("NCBI_API_KEY", "")
     NCBI_EMAIL: str = os.getenv("NCBI_EMAIL", "annotrieve-xrefs@crg.eu")
-    NCBI_TOOL: str = os.getenv("NCBI_TOOL", "annotrieve-xrefs")
+    NCBI_TOOL: str = os.getenv("NCBI_TOOL", "annotrieve-genes")
     # Fetch threads of one download. One request takes about half a second, so using a rate of R/s
     # needs about R/2 threads.
     NCBI_WORKERS: int = _env_int("NCBI_WORKERS", 16)

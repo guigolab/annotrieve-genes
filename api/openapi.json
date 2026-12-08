@@ -803,7 +803,7 @@
   },
   "info": {
     "description": "From gene names to annotations, gene coordinates and sequences.\n\n- **search**: `/names` (prefix discovery), `/hits` (which annotations contain these exact gene names).\n- **loci**: `/loci` (where those genes are: one row per gene, as json, tsv or ndjson).\n- **distributions**: `POST /distributions` (gene length per clade) and `GET /distributions/{taxid}/points` (one dot per annotation).\n- **downloads**: `/downloads` (queue a CDS, transcript or protein FASTA for up to 1,000 genes, poll it, fetch the gzipped file; `?dry_run=true` estimates), `/downloads/quota`, optionally with your own NCBI API key, and `/transcripts` and `/genes/{locus_ref}/transcripts` (which transcripts a request would pick).\n- **annotations**: per-annotation genes and cross-references (legacy shard-backed).",
-    "title": "Annotrieve xrefs",
+    "title": "Annotrieve genes",
     "version": "1.1.0"
   },
   "openapi": "3.1.0",

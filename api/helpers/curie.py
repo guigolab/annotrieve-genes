@@ -1,4 +1,4 @@
-"""CURIE parsing for the annotrieve-xrefs API (sidecar §4)."""
+"""CURIE parsing for the annotrieve-genes API (sidecar §4)."""
 from __future__ import annotations
 
 import re

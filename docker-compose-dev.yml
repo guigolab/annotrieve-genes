@@ -1,6 +1,6 @@
 services:
 
-  annotrieve-xrefs-nginx:
+  annotrieve-genes-nginx:
     build:
       context: ./nginx
       dockerfile: Dockerfile
@@ -10,13 +10,13 @@ services:
     ports:
       - "95:80"
     depends_on:
-      - annotrieve-xrefs-api
+      - annotrieve-genes-api
 
-  annotrieve-xrefs-api:
+  annotrieve-genes-api:
     build:
       context: .
       dockerfile: api/Dockerfile
-    container_name: annotrieve-xrefs-api
+    container_name: annotrieve-genes-api
     restart: always
     command: uvicorn main:app --host 0.0.0.0 --port 5000 --reload
     env_file:

@@ -1,7 +1,7 @@
-proxy_cache_path /var/cache/nginx levels=1:2 keys_zone=xrefs_cache:10m max_size=10g inactive=60m;
+proxy_cache_path /var/cache/nginx levels=1:2 keys_zone=genes_cache:10m max_size=10g inactive=60m;
 
 # Global ceiling across all clients (Traefik enforces per-IP separately).
-limit_req_zone $server_name zone=xrefs_global:10m rate=20r/s;
+limit_req_zone $server_name zone=genes_global:10m rate=20r/s;
 
 map $http_x_forwarded_for $real_client_ip {
     ~^([^,\s]+) $1;
@@ -14,7 +14,7 @@ map $request_method $download_post_key {
     POST $real_client_ip;
     default "";
 }
-limit_req_zone $download_post_key zone=xrefs_download_post:10m rate=1r/s;
+limit_req_zone $download_post_key zone=genes_download_post:10m rate=1r/s;
 
 log_format analytics_json escape=json '{'
     '"time":"$time_iso8601",'
@@ -44,20 +44,18 @@ server {
 
     add_header X-Content-Type-Options "nosniff" always;
 
-    location = /annotrieve-xrefs {
-        return 301 /annotrieve-xrefs/api/v1/;
-    }
-
-    location = /annotrieve-xrefs/ {
-        return 301 /annotrieve-xrefs/api/v1/;
+    # The service is served at /annotrieve-genes; /annotrieve-xrefs (its former name) stays an alias
+    # during the beta. Both prefixes reach the same locations: limits and cache are shared.
+    location ~ ^/annotrieve-(?:genes|xrefs)/?$ {
+        return 301 /annotrieve-genes/api/v1/;
     }
 
     # Health is not cached (Compose / Traefik probes).
-    location = /annotrieve-xrefs/api/v1/health {
+    location ~ ^/annotrieve-(?:genes|xrefs)/api/v1/health/?$ {
         access_log /var/log/nginx/api.log analytics_json;
 
-        rewrite ^/annotrieve-xrefs/api/v1/?(.*)$ /$1 break;
-        proxy_pass http://annotrieve-xrefs-api:5000/;
+        rewrite ^/annotrieve-(?:genes|xrefs)/api/v1/?(.*)$ /$1 break;
+        proxy_pass http://annotrieve-genes-api:5000;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $http_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -73,15 +71,15 @@ server {
     # Downloads: queueing, status polling and the gzipped FASTA. Each request is short (the work runs
     # in the queue, not in the request); the file is streamed unbuffered. Never cached (a cached 200
     # would freeze a status).
-    location ^~ /annotrieve-xrefs/api/v1/downloads {
+    location ~ ^/annotrieve-(?:genes|xrefs)/api/v1/downloads(?:/|$) {
         access_log /var/log/nginx/api.log analytics_json;
 
-        limit_req zone=xrefs_global burst=40 nodelay;
-        limit_req zone=xrefs_download_post burst=5 nodelay;
+        limit_req zone=genes_global burst=40 nodelay;
+        limit_req zone=genes_download_post burst=5 nodelay;
         limit_req_status 429;
 
-        rewrite ^/annotrieve-xrefs/api/v1/?(.*)$ /$1 break;
-        proxy_pass http://annotrieve-xrefs-api:5000/;
+        rewrite ^/annotrieve-(?:genes|xrefs)/api/v1/?(.*)$ /$1 break;
+        proxy_pass http://annotrieve-genes-api:5000;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $http_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -101,14 +99,14 @@ server {
     }
 
     # Transcript lists read GFF slices for up to a few hundred genes: long timeout, never cached.
-    location ^~ /annotrieve-xrefs/api/v1/transcripts {
+    location ~ ^/annotrieve-(?:genes|xrefs)/api/v1/transcripts(?:/|$) {
         access_log /var/log/nginx/api.log analytics_json;
 
-        limit_req zone=xrefs_global burst=40 nodelay;
+        limit_req zone=genes_global burst=40 nodelay;
         limit_req_status 429;
 
-        rewrite ^/annotrieve-xrefs/api/v1/?(.*)$ /$1 break;
-        proxy_pass http://annotrieve-xrefs-api:5000/;
+        rewrite ^/annotrieve-(?:genes|xrefs)/api/v1/?(.*)$ /$1 break;
+        proxy_pass http://annotrieve-genes-api:5000;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $http_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -127,14 +125,14 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
     }
 
-    location /annotrieve-xrefs/api/v1/ {
+    location ~ ^/annotrieve-(?:genes|xrefs)/api/v1/ {
         access_log /var/log/nginx/api.log analytics_json;
 
-        limit_req zone=xrefs_global burst=40 nodelay;
+        limit_req zone=genes_global burst=40 nodelay;
         limit_req_status 429;
 
-        rewrite ^/annotrieve-xrefs/api/v1/?(.*)$ /$1 break;
-        proxy_pass http://annotrieve-xrefs-api:5000/;
+        rewrite ^/annotrieve-(?:genes|xrefs)/api/v1/?(.*)$ /$1 break;
+        proxy_pass http://annotrieve-genes-api:5000;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $http_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -150,7 +148,7 @@ server {
         proxy_buffers 8 4k;
         proxy_busy_buffers_size 8k;
 
-        proxy_cache xrefs_cache;
+        proxy_cache genes_cache;
         proxy_cache_methods GET HEAD;
         proxy_cache_key "$scheme$request_method$host$request_uri";
         proxy_cache_lock on;

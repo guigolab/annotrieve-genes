@@ -8,7 +8,7 @@ What Annotrieve serves is what xrefs serves: an annotation Annotrieve dropped le
 index at the next sync, however many were dropped at once. If Annotrieve was wrong, it is
 fixed there and the next sync follows it.
 
-The ``annotrieve-xrefs-sync`` compose service runs it with ``--daily``: a long-running loop
+The ``annotrieve-genes-sync`` compose service runs it with ``--daily``: a long-running loop
 that starts one sync (a child process) every day at 07:00 Europe/Madrid, after Annotrieve's
 nightly and weekly jobs (import Saturday 00:00, record and file updates Sunday 03:00 and
 04:00, the monthly prune of annotations whose source is gone on a Monday at 05:00). A day

@@ -1,1 +1,1 @@
-"""Read helpers for the annotrieve-xrefs API."""
+"""Read helpers for the annotrieve-genes API."""

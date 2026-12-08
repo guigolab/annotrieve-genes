@@ -27,7 +27,7 @@ Nothing is followed through symlinks and nothing outside --work-dir and --result
 --apply holds the sync's lock from the first deletion to the last, so a sync cannot start
 under it (the scheduled one waits for it). While a sync runs, --apply refuses (exit 75), or
 waits for it with --wait. On the host (``docker`` available) the lock is taken in the sync
-container (``docker exec -i annotrieve-xrefs-sync python -m gene_corpus.lock --hold``, held until
+container (``docker exec -i annotrieve-genes-sync python -m gene_corpus.lock --hold``, held until
 this tool ends); inside the container, or with --lock-file, the local lock file is used.
 Memory use is constant: directories are walked one at a time.
 """
@@ -49,7 +49,7 @@ from pathlib import Path
 
 HOUR = 3600.0
 EXIT_BUSY = 75
-SYNC_CONTAINER = "annotrieve-xrefs-sync"
+SYNC_CONTAINER = "annotrieve-genes-sync"
 LOCK_FILE = Path("/tmp/annotrieve-xrefs-sync.lock")
 
 

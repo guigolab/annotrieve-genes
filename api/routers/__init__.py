@@ -1,4 +1,4 @@
-"""Aggregate API routers (nginx strips /annotrieve-xrefs/api/v1).
+"""Aggregate API routers (nginx strips /annotrieve-genes/api/v1, or its alias /annotrieve-xrefs/api/v1).
 
 Do not use ``from __future__ import annotations`` here: it binds the name
 ``annotations`` and breaks ``from routers import annotations``.

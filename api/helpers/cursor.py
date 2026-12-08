@@ -1,4 +1,4 @@
-"""Query rejection helpers for the annotrieve-xrefs API."""
+"""Query rejection helpers for the annotrieve-genes API."""
 from __future__ import annotations
 
 from typing import Any

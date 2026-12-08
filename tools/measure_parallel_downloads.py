@@ -5,7 +5,7 @@ machine; gffread and the GFF files are real. Run it in a container with the API'
 
     docker run --rm --memory=2g --memory-swap=2g -v $PWD:/repo:ro \
         -v /data/annotrieve/files:/data/annotations:ro -e PYTHONPATH=/repo/api:/repo \
-        -e ANNOTATIONS_DIR=/data/annotations annotrieve-xrefs:latest \
+        -e ANNOTATIONS_DIR=/data/annotations annotrieve-genes:latest \
         python /repo/tools/measure_parallel_downloads.py
 
 Two kinds of download: "one" takes many genes of one large annotation (limited by NCBI), "many"

@@ -1,6 +1,6 @@
 services:
 
-  annotrieve-xrefs-nginx:
+  annotrieve-genes-nginx:
     build:
       context: ./nginx
       dockerfile: Dockerfile
@@ -10,29 +10,30 @@ services:
     labels:
       - "traefik.enable=true"
       # Higher priority than Annotrieve's PathPrefix(`/annotrieve`) so this
-      # path is not swallowed by the shorter prefix.
-      - "traefik.http.routers.annotrieve-xrefs-nginx.rule=(Host(`genome.crg.es`) || Host(`genome.crg.cat`) || Host(`genome.crg.eu`)) && PathPrefix(`/annotrieve-xrefs`)"
-      - "traefik.http.routers.annotrieve-xrefs-nginx.priority=100"
-      - "traefik.http.routers.annotrieve-xrefs-nginx.tls=true"
-      - "traefik.http.routers.annotrieve-xrefs-nginx.entrypoints=web_https"
-      - "traefik.http.services.annotrieve-xrefs-nginx.loadBalancer.server.port=80"
-      - "traefik.http.middlewares.annotrieve-xrefs-ratelimit.ratelimit.average=3"
-      - "traefik.http.middlewares.annotrieve-xrefs-ratelimit.ratelimit.period=1s"
-      - "traefik.http.middlewares.annotrieve-xrefs-ratelimit.ratelimit.burst=9"
-      - "traefik.http.middlewares.annotrieve-xrefs-ratelimit.ratelimit.sourcecriterion.ipstrategy.depth=0"
-      - "traefik.http.routers.annotrieve-xrefs-nginx.middlewares=annotrieve-xrefs-ratelimit"
+      # path is not swallowed by the shorter prefix. /annotrieve-xrefs is the
+      # service's former name, kept as an alias during the beta.
+      - "traefik.http.routers.annotrieve-genes-nginx.rule=(Host(`genome.crg.es`) || Host(`genome.crg.cat`) || Host(`genome.crg.eu`)) && (PathPrefix(`/annotrieve-genes`) || PathPrefix(`/annotrieve-xrefs`))"
+      - "traefik.http.routers.annotrieve-genes-nginx.priority=100"
+      - "traefik.http.routers.annotrieve-genes-nginx.tls=true"
+      - "traefik.http.routers.annotrieve-genes-nginx.entrypoints=web_https"
+      - "traefik.http.services.annotrieve-genes-nginx.loadBalancer.server.port=80"
+      - "traefik.http.middlewares.annotrieve-genes-ratelimit.ratelimit.average=3"
+      - "traefik.http.middlewares.annotrieve-genes-ratelimit.ratelimit.period=1s"
+      - "traefik.http.middlewares.annotrieve-genes-ratelimit.ratelimit.burst=9"
+      - "traefik.http.middlewares.annotrieve-genes-ratelimit.ratelimit.sourcecriterion.ipstrategy.depth=0"
+      - "traefik.http.routers.annotrieve-genes-nginx.middlewares=annotrieve-genes-ratelimit"
     networks:
       - monstre
     depends_on:
-      - annotrieve-xrefs-api
+      - annotrieve-genes-api
 
-  annotrieve-xrefs-api:
+  annotrieve-genes-api:
     # One image for the API and the sync service: the server keeps a single copy.
-    image: annotrieve-xrefs:latest
+    image: annotrieve-genes:latest
     build:
       context: .
       dockerfile: api/Dockerfile
-    container_name: annotrieve-xrefs-api
+    container_name: annotrieve-genes-api
     restart: always
     # Time to stop: running downloads step aside at once and go back to the queue; open responses
     # get up to gunicorn's --graceful-timeout (50 s). Docker's default 10 s would kill them first.
@@ -68,7 +69,7 @@ services:
       - PRESENCE_RAM_DIR=/dev/shm/presence
       - PRESENCE_RAM_MAX_MB=450
       - PRESENCE_RECHECK_S=5
-      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-https://genome.crg.es/annotrieve-xrefs/api/v1}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-https://genome.crg.es/annotrieve-genes/api/v1}
       - SEQUENCES_RESULTS_DIR=/data/results
       - NCBI_RATE_STATE_FILE=/tmp/annotrieve-ncbi-rate   # local on purpose: flock is unreliable on NFS
       - SEQUENCES_MAX_RESULTS=100
@@ -102,14 +103,14 @@ services:
   # Daily mirror of Annotrieve's production catalogue into the index (gene_corpus/sync.py --daily):
   # one sync every day at 07:00 Europe/Madrid, after Annotrieve's nightly, weekend and monthly
   # prune jobs, published to /data/gene_corpus/serve/current, which the API picks up by itself. Same image as the API. Run one now:
-  #   docker compose exec annotrieve-xrefs-sync python -m gene_corpus.sync --work-dir /data/gene_corpus --files-root /data/annotations
-  annotrieve-xrefs-sync:
+  #   docker compose exec annotrieve-genes-sync python -m gene_corpus.sync --work-dir /data/gene_corpus --files-root /data/annotations
+  annotrieve-genes-sync:
     # Same image as the API (same build, same tag: built once, stored once).
-    image: annotrieve-xrefs:latest
+    image: annotrieve-genes:latest
     build:
       context: .
       dockerfile: api/Dockerfile
-    container_name: annotrieve-xrefs-sync
+    container_name: annotrieve-genes-sync
     restart: always
     # A real PID 1 (tini): reaps the processes of stopped steps and forwards docker stop's SIGTERM.
     init: true
