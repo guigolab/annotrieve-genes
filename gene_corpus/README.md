@@ -1,6 +1,6 @@
 # gene_corpus
 
-The offline half of annotrieve-xrefs. It reads annotation files (GFF3), keeps the gene names and
+The offline half of annotrieve-genes (formerly annotrieve-xrefs). It reads annotation files (GFF3), keeps the gene names and
 cross-references, and builds the small SQLite files that the API (`../api`) serves. Nothing here
 runs inside the API process; it runs as two command-line steps on the host, with flat memory
 (under about 2 GB) and scratch files on the NFS work area.

@@ -9,7 +9,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from helpers.errors import error_detail
 from helpers.http_cache import DataVersionCache
@@ -142,7 +143,23 @@ def create_app() -> FastAPI:
         ],
         version="1.1.0",
         lifespan=lifespan,
+        # Behind nginx the API lives under a path prefix (/annotrieve-genes/api/v1, or its alias
+        # /annotrieve-xrefs/api/v1) that it never sees. A relative server resolves against the
+        # schema's own URL, so "Try it out" calls the prefix the docs were opened under.
+        servers=[{"url": "."}],
+        # Built-in docs load the schema from "/openapi.json", the host root: replaced below.
+        docs_url=None,
+        redoc_url=None,
     )
+
+    # The pages load "openapi.json" relative to themselves: right under any prefix and locally.
+    @app.get("/docs", include_in_schema=False)
+    def swagger_docs() -> HTMLResponse:
+        return get_swagger_ui_html(openapi_url="openapi.json", title=f"{app.title} - Swagger UI")
+
+    @app.get("/redoc", include_in_schema=False)
+    def redoc_docs() -> HTMLResponse:
+        return get_redoc_html(openapi_url="openapi.json", title=f"{app.title} - ReDoc")
 
     app.add_middleware(DataVersionCache)
 

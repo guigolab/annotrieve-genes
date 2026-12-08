@@ -84,7 +84,7 @@ def fetch_report_lines(url: str, *, timeout: float = 120.0) -> Iterator[str]:
     connection drops); and a response that is neither chunked nor sized, whose end cannot be
     told from a dropped connection, is refused. Annotrieve sends it chunked."""
     req = urllib.request.Request(url, headers={"Accept": "text/tab-separated-values",
-                                               "User-Agent": "annotrieve-xrefs-catalogue"})
+                                               "User-Agent": "annotrieve-genes-catalogue"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if not getattr(resp, "chunked", False) and resp.length is None:

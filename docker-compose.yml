@@ -1,3 +1,7 @@
+# The compose project keeps its first name, whatever the checkout folder is called: volumes
+# (annotrieve-xrefs_xrefs_tmp) and `--remove-orphans` depend on it.
+name: annotrieve-xrefs
+
 services:
 
   annotrieve-genes-nginx:

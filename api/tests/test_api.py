@@ -423,6 +423,18 @@ def test_committed_openapi_schema_matches_the_app() -> None:
     assert committed == json.loads(json.dumps(app.openapi())), "stale api/openapi.json"
 
 
+def test_docs_load_the_schema_relative_to_themselves(client: TestClient) -> None:
+    """Behind nginx the API sits under a path prefix: the pages must not ask the host root."""
+    for page in ("/docs", "/redoc"):
+        r = client.get(page)
+        assert r.status_code == 200 and "text/html" in r.headers["content-type"]
+        assert "'openapi.json'" in r.text or '"openapi.json"' in r.text
+        assert "/openapi.json" not in r.text
+    schema = client.get("/openapi.json").json()
+    assert schema["servers"] == [{"url": "."}]
+    assert "/docs" not in schema["paths"] and "/redoc" not in schema["paths"]
+
+
 def test_annotation_genes_cursor_walks_the_same_pages_as_offset(client: TestClient) -> None:
     first = client.get("/annotations/ann-human/genes", params={"limit": 1}).json()
     assert first["next_cursor"] and first["offset"] == 0

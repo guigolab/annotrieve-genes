@@ -2725,6 +2725,11 @@
       }
     }
   },
+  "servers": [
+    {
+      "url": "."
+    }
+  ],
   "tags": [
     {
       "description": "Liveness.",

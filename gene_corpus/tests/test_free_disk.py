@@ -246,11 +246,11 @@ def test_on_the_host_the_sync_container_holds_the_lock(monkeypatch, first_line, 
     monkeypatch.setattr(free_disk.shutil, "which", lambda name: "/usr/bin/docker")
     ran = []
     try:
-        with REAL_SYNC_LOCK(None, "annotrieve-xrefs-sync", False):
+        with REAL_SYNC_LOCK(None, "annotrieve-genes-sync", False):
             ran.append(fake.stdin.closed)              # still held inside the block
     except free_disk.SyncBusy:
         ran.append("busy")
-    assert fake.cmd == ["docker", "exec", "-i", "annotrieve-xrefs-sync", "python", "-m",
+    assert fake.cmd == ["docker", "exec", "-i", "annotrieve-genes-sync", "python", "-m",
                         "gene_corpus.lock", "--hold"]
     if outcome == "held":
         assert ran == [False] and fake.stdin.closed    # let go after the block

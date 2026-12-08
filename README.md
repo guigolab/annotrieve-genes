@@ -36,7 +36,7 @@ Paged list endpoints use `limit`, `offset`, and exact `total`:
 
 Failed responses: `{"detail": {"code": "...", "message": "..."}}`. Validation failures are **422** with `code=validation_error`. An unexpected server error is **500** `internal_error` (the cause is in the server log, not in the answer); a failed read of the index on the network drive is **503** `index_unavailable` with `Retry-After`.
 
-Production rate limits: **3 req/s per IP**, ~**20 req/s** globally. Saturated `/hits` concurrency returns **503** with `Retry-After: 1`. Saturated `/names` concurrency (`NAMES_MAX_INFLIGHT`, 4 per worker) returns **503** `names_busy` with `Retry-After: 2`.
+Production rate limits: **3 req/s per IP** (burst 9), **50 req/s** for all clients together (burst 100; over it **429**). Saturated `/hits` concurrency returns **503** with `Retry-After: 1`. Saturated `/names` concurrency (`NAMES_MAX_INFLIGHT`, 4 per worker) returns **503** `names_busy` with `Retry-After: 2`.
 
 ---
 
@@ -379,7 +379,7 @@ Setup on the server:
 - Start it with `docker compose up -d --build annotrieve-genes-sync`.
 - The API and the sync use one image, `annotrieve-genes:latest` (about 245 MB), built once from `api/Dockerfile`. It holds the prebuilt gffread 0.12.9 binary (pinned by checksum; 0.12.9 is the first release with `-u`, which the genomic download needs) and the Python packages without pip or pysam's compile-only sources. Nothing is compiled during the build.
 
-Upgrading from the annotrieve-xrefs names (services, containers and image were renamed; host folders, the lock file and the compose project stay as they were):
+Upgrading from the annotrieve-xrefs names (services, containers and image were renamed; host folders, the lock file and the compose project stay as they were; the project name is pinned in `docker-compose.yml`, so a checkout in a folder with another name still finds the same volume and containers):
 - Stop the old containers before pulling, so the old and new sync never run together and Traefik never routes to two nginx: `docker compose down` (with the old compose file), then `git pull`, then `docker compose up -d --build --remove-orphans`.
 - A download that was running at that moment is queued again by the new runner; finished files in `/data/annotrieve-xrefs/sequences` are kept.
 - If `.env` sets `PUBLIC_BASE_URL` or `NCBI_TOOL` to the old name, update them. `docker image rm annotrieve-xrefs:latest` frees the old image.
