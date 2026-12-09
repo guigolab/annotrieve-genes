@@ -610,7 +610,7 @@ def get_download_fasta(download_id: str):
                  "X-Download-Id": download_id, "X-Data-Version": str(st.get("data_version", ""))})
 
 
-@router.get("/downloads/{download_id}/report", summary="Per-gene outcome table (tsv)",
+@router.get("/downloads/{download_id}/report", summary="Per-gene outcome table (tsv), after a header of # lines describing the request",
             responses={200: {"description": "tsv", "content": {"text/tab-separated-values": {
                 "schema": {"type": "string"}}}}, 404: _ERR, 409: _ERR})
 def get_download_report(download_id: str):

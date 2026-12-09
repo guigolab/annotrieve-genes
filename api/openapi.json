@@ -1885,7 +1885,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Per-gene outcome table (tsv)",
+        "summary": "Per-gene outcome table (tsv), after a header of # lines describing the request",
         "tags": [
           "downloads"
         ]

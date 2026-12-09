@@ -50,6 +50,7 @@ class Source:
         try:
             self.reader = presence_reader()
             self.pres, self.loci, self.data_version = open_request_connections()
+            self.catalogue_date = self._catalogue_date()
             self.q = None
             if req.query is not None:
                 try:
@@ -67,6 +68,15 @@ class Source:
         except Exception as exc:                          # HTTPException from the helpers
             self.close()
             raise _convert(exc) from exc
+
+    def _catalogue_date(self) -> str | None:
+        """When the Annotrieve report this index mirrors was read (for the report's header)."""
+        try:
+            row = self.pres.execute(
+                "SELECT value FROM meta WHERE key = 'catalogue_loaded_at'").fetchone()
+        except sqlite3.Error:
+            return None
+        return row[0] if row else None
 
     def close(self) -> None:
         for conn in (self.pres, self.loci, self.ref):

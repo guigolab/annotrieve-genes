@@ -11,6 +11,7 @@ always fatal.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -21,6 +22,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from helpers.gff_slice import dedupe_gff_lines, shift_gff_lines, write_gff, write_multi_fasta
@@ -34,7 +36,7 @@ from helpers.ncbi_eutils import NcbiError, NcbiEutilsClient, get_ncbi_client
 from helpers.tabix_fetch import release_memory
 from helpers.windows import CoalescedWindow, GenomicWindow, coalesce_windows, slice_sequence
 from services.seq_genes import Gene
-from services.seq_request import SeqRequest
+from services.seq_request import QUERY_FIELDS, SeqRequest
 from services.seq_resolve import GeneResolver, Resolved, SeqError
 from services.seq_slots import pool as shared
 from settings import settings
@@ -349,10 +351,94 @@ def _row(*cols) -> str:
     return "\t".join(str(c).replace("\t", " ").replace("\n", " ") for c in cols) + "\n"
 
 
+_LIST_SHOWN = 20             # entries of a long list written out in the report's header
+_JSON_MAX_CHARS = 4000       # the request as JSON is written whole only up to this size
+
+
+def _one_line(value) -> str:
+    """Text for one ``#`` line: no tab, no line break, no other control character."""
+    return "".join(" " if (c.isspace() or ord(c) < 32) else c for c in str(value)).strip()
+
+
+def _listed(value) -> str:
+    """``a,b,c`` (at most ``_LIST_SHOWN`` entries, then ``(+N more)``); ``-`` when empty."""
+    if value is None or value == "" or value == [] or value == ():
+        return "-"
+    if isinstance(value, (list, tuple)):
+        shown = ",".join(_one_line(v) for v in value[:_LIST_SHOWN])
+        return shown + (f" (+{len(value) - _LIST_SHOWN} more)" if len(value) > _LIST_SHOWN else "")
+    return _one_line(value)
+
+
+def report_header(req: SeqRequest, *, download_id: str, data_version: str | None,
+                  catalogue_date: str | None, n_genes: int, n_sequences: int, n_skipped: int,
+                  reasons: dict[str, int], finished: datetime | None = None) -> str:
+    """The ``#`` lines at the top of the report TSV: what was asked and what came out, enough to
+    ask for the same download again. Never holds the client's NCBI key or address."""
+    norm = req.normalised()
+    rule = norm["transcript"]
+    when = (finished or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lines = [
+        "annotrieve-xrefs download report",
+        f"generated: {when}",
+        f"download_id: {download_id}",
+        f"data_version: {data_version or '-'}",
+        f"catalogue_date: {catalogue_date or '-'}",
+        f"action: {norm['action']}",
+        f"transcript_rule: {rule if isinstance(rule, str) else json.dumps(rule, sort_keys=True)}",
+        f"flank_bp: {norm['buffer_bp']}",
+        f"exon_coords: {str(norm['exon_coords']).lower()}",
+        f"on_error: {norm['on_error']}",
+        f"max_genes: {norm['max_genes']}",
+    ]
+    if req.query is not None:
+        lines.append("genes_from: query")
+        for key in QUERY_FIELDS:
+            val = req.query.get(key)
+            if isinstance(val, bool):
+                val = str(val).lower()
+            elif isinstance(val, (list, tuple)) and val and isinstance(val[0], dict):
+                val = [json.dumps(v, sort_keys=True) for v in val]
+            lines.append(f"query.{key}: {_listed(val)}")
+    elif req.ids is not None:
+        lines.append("genes_from: ids")
+        lines.append(f"ids: {len(req.ids)} annotation(s), "
+                     f"{sum(len(i) for _a, i in req.ids)} id(s); annotations: "
+                     f"{_listed([a for a, _i in req.ids])}")
+    else:
+        lines.append("genes_from: loci")
+        loci = req.loci or ()
+        lines.append(f"loci: {len(loci)} entries; first: "
+                     f"{_listed([e.locus_ref + (':' + e.transcript_id if e.transcript_id else '') for e in loci])}")
+    lines += [
+        f"genes: {n_genes}",
+        f"sequences: {n_sequences}",
+        f"skipped_genes: {n_skipped}"
+        + (" (" + ", ".join(f"{k} {v}" for k, v in sorted(reasons.items())) + ")" if reasons else ""),
+        "fasta_record: >symbol|organism|taxid|assembly|annotation_id|transcript_id "
+        "seqid:start-end(strand)" + (" buffer=<flank_bp>" if norm["buffer_bp"] else ""),
+    ]
+    blob = json.dumps(norm, sort_keys=True, separators=(",", ":"))
+    lines.append("request_json: " + (blob if len(blob) <= _JSON_MAX_CHARS
+                                      else f"(not written: {len(blob):,} characters)"))
+    return "".join(f"# {_one_line(line)}\n" for line in lines)
+
+
+def _prepend(header: str, rows: Path, dest: Path) -> None:
+    """``dest`` = ``header`` + the rows of ``rows`` (copied in blocks, not read whole)."""
+    tmp = dest.with_name(dest.name + ".hdr")
+    with open(tmp, "w", encoding="utf-8") as out, open(rows, encoding="utf-8") as src:
+        out.write(header)
+        shutil.copyfileobj(src, out, 1 << 20)
+    os.replace(tmp, dest)
+    rows.unlink(missing_ok=True)
+
+
 def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                total: int | None = None, progress: Progress | None = None,
                deadline: float | None = None, client: NcbiEutilsClient | None = None,
-               fetch_threads: int | None = None, check: Check | None = None) -> ExportResult:
+               fetch_threads: int | None = None, check: Check | None = None,
+               data_version: str | None = None, catalogue_date: str | None = None) -> ExportResult:
     """
     Three stages per batch of genes: *prepare* (resolve in the GFFs, fetch NCBI windows), *process*
     (gffread, a few groups at a time) and *write* (in request order). Prepare of batch k+1 runs in a
@@ -362,18 +448,21 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
     genes or ``SEQUENCES_BATCH_BP``); open GFF indexes and gffread children are shared by all running
     downloads (see ``seq_slots``).
 
-    ``client`` is the NCBI client to spend (default: the service's own key).
+    ``client`` is the NCBI client to spend (default: the service's own key). ``data_version`` and
+    ``catalogue_date`` go into the ``#`` header of the report (``report_header``).
     """
     with shared.running():
         return _run_export(req, items, out_dir=out_dir, total=total, progress=progress,
                            deadline=deadline, client=client or get_ncbi_client(),
                            fetch_threads=fetch_threads or int(settings.NCBI_WORKERS),
-                           check=check or (lambda: None))
+                           check=check or (lambda: None),
+                           data_version=data_version, catalogue_date=catalogue_date)
 
 
 def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total: int | None,
                 progress: Progress | None, deadline: float | None, client: NcbiEutilsClient,
-                fetch_threads: int, check: Check) -> ExportResult:
+                fetch_threads: int, check: Check, data_version: str | None = None,
+                catalogue_date: str | None = None) -> ExportResult:
     deadline = deadline if deadline is not None else (time.monotonic() + float(settings.SEQUENCES_DEADLINE_S))
     out_dir.mkdir(parents=True, exist_ok=True)
     n_resolvers = max(1, int(settings.SEQUENCES_RESOLVE_WORKERS))
@@ -548,6 +637,9 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
 
     fasta_path, manifest_path = out_dir / "result.fa", out_dir / "manifest.tsv"
     os.replace(fasta_part, fasta_path)
-    os.replace(manifest_part, manifest_path)
+    _prepend(report_header(req, download_id=out_dir.name, data_version=data_version,
+                           catalogue_date=catalogue_date, n_genes=n_genes, n_sequences=n_seq,
+                           n_skipped=counts["skipped"], reasons=dict(reasons)),
+             manifest_part, manifest_path)
     return ExportResult(fasta_path, manifest_path, n_seq, n_genes, counts["skipped"],
                         dict(reasons))

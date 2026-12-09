@@ -163,8 +163,14 @@ def dl(client, body, headers=None, wait: float = 30.0):
     return Reply(f, gzip.decompress(f.content).decode())
 
 
-def report(client, r) -> str:
+def report_raw(client, r) -> str:
     return client.get(f"/downloads/{r.id}/report").text
+
+
+def report(client, r) -> str:
+    """The report without its ``#`` header lines: the column row, then one row per gene."""
+    return "".join(ln for ln in report_raw(client, r).splitlines(keepends=True)
+                   if not ln.startswith("#"))
 
 
 def estimate(client, body):
@@ -1397,3 +1403,57 @@ def test_the_defline_carries_the_taxon_id_after_the_organism(taxid, field):
     assert _defline(res, "NM_1", 0) == (
         f"TP53|Homo_sapiens|{field}|GCF_000001405.40|ann1|NM_1 chr17:10-99(-)")
     assert _defline(res, "NM_1", 50).endswith(" chr17:10-99(-) buffer=50")
+
+
+def test_the_report_starts_with_what_was_asked_and_what_came_out(seq_client):
+    client, _ = seq_client
+    r = dl(client, {**TP53, "transcript": "longest", "buffer_bp": 0})
+    raw = report_raw(client, r)
+    head = [ln for ln in raw.splitlines() if ln.startswith("#")]
+    assert raw.startswith("# annotrieve-xrefs download report\n")
+    assert head and raw.splitlines()[len(head)].startswith("locus_ref\t")   # then the column row
+    kv = dict(ln[2:].split(": ", 1) for ln in head[1:])
+    assert kv["download_id"] == r.id and kv["data_version"] == r.headers["X-Data-Version"]
+    assert kv["action"] == "cds" and kv["transcript_rule"] == "longest"
+    assert kv["flank_bp"] == "0" and kv["on_error"] and kv["max_genes"]
+    assert kv["genes_from"] == "query" and kv["query.names"] == "tp53"
+    assert kv["query.alias"] == "off" and kv["query.include_taxids"] == "-"
+    assert kv["genes"] == "5" and kv["sequences"] == "5" and kv["skipped_genes"] == "0"
+    assert kv["fasta_record"].startswith(">symbol|organism|taxid|assembly|annotation_id|transcript_id")
+    import json as _json
+    assert _json.loads(kv["request_json"])["query"]["names"] == ["tp53"]
+    assert all(ln.startswith("# ") for ln in head)
+    assert "api_key" not in raw and "owner" not in raw.split("locus_ref")[0]   # no key, no client
+
+
+def test_the_report_header_lists_loci_and_skipped_reasons(seq_client):
+    client, _ = seq_client
+    ref = client.post("/transcripts", json=TP53).json()["genes"][0]["locus_ref"]
+    r = dl(client, {"loci": [ref, "nope:0"], "action": "cds", "on_error": "skip"})
+    head = [ln for ln in report_raw(client, r).splitlines() if ln.startswith("#")]
+    kv = dict(ln[2:].split(": ", 1) for ln in head[1:])
+    assert kv["genes_from"] == "loci" and kv["loci"].startswith("2 entries; first: " + ref)
+    assert kv["skipped_genes"].startswith("1 (") and "annotation_not_found" in kv["skipped_genes"]
+
+
+def test_the_report_header_caps_long_lists_and_keeps_each_line_whole():
+    from datetime import datetime, timezone
+    from services.seq_export import report_header
+    from services.seq_request import parse_request
+    names = [f"gene{i}" for i in range(60)]
+    req = parse_request({"query": {"names": names + ["bad\tname\nwith break"]}, "action": "cds"})
+    text = report_header(req, download_id="abc", data_version="dv", catalogue_date=None, n_genes=1,
+                         n_sequences=1, n_skipped=0, reasons={},
+                         finished=datetime(2026, 12, 9, tzinfo=timezone.utc))
+    lines = text.splitlines()
+    assert all(ln.startswith("# ") and "\t" not in ln for ln in lines)
+    names_line = next(ln for ln in lines if ln.startswith("# query.names:"))
+    assert names_line.endswith("(+41 more)") and names_line.count(",") == 19
+    assert "# catalogue_date: -" in lines and "# generated: 2026-12-09T00:00:00Z" in lines
+    import json as _json
+    blob = next(ln for ln in lines if ln.startswith("# request_json:"))[len("# request_json: "):]
+    assert len(_json.loads(blob)["query"]["names"]) == 61          # the JSON is whole, the list capped
+    big = parse_request({"query": {"names": [f"gene{i:04d}" for i in range(500)]}, "action": "cds"})
+    text = report_header(big, download_id="abc", data_version="dv", catalogue_date="2026-12-07",
+                         n_genes=1, n_sequences=1, n_skipped=0, reasons={})
+    assert "# request_json: (not written: " in text and "# catalogue_date: 2026-12-07" in text

@@ -169,7 +169,9 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
                              n_ok=counts.get("ok", 0), n_skipped=counts.get("skipped", 0))
 
             result = run_export(req, src.items(), out_dir=d, total=total, progress=progress,
-                                client=client, fetch_threads=threads, check=check)
+                                client=client, fetch_threads=threads, check=check,
+                                data_version=src.data_version,
+                                catalogue_date=src.catalogue_date)
             data_version = src.data_version
         finally:
             if src is not None:

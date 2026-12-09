@@ -278,11 +278,13 @@ Ask for up to **1,000** CDS, transcript or protein sequences. The work runs in *
 | Ask | `POST /downloads` | `202` with `Location` and the status. An equal request returns the download that exists (`200` when finished) and costs no quota. |
 | Follow | `GET /downloads/{id}` | `state` (`queued`, `running`, `done`, `failed`), `queue_position`, `progress`, `links`; `Retry-After` while waiting |
 | Fetch | `GET /downloads/{id}/fasta` | gzip-compressed FASTA (`application/gzip`); `409 download_not_ready` before `done` |
-| Skipped genes | `GET /downloads/{id}/report` | tab-separated outcome per gene |
+| Skipped genes | `GET /downloads/{id}/report` | tab-separated outcome per gene, after a header of `# ` lines (see below) |
 | Cancel or delete | `DELETE /downloads/{id}` | `204`; only the client that asked |
 | Your quota | `GET /downloads/quota` | `limit`, `used`, `remaining`, `resets_at`, `active` |
 
 Limits per client IP: 10 new downloads per rolling 24 hours (`429 daily_quota_exceeded`, with `Retry-After`) and 2 waiting or running at once (`429 too_many_active_downloads`). Files are removed 10 minutes after the first complete download, 2 hours after `done` if never fetched, 1 hour after a failure. The store holds at most 100 downloads and the queue 50 (`503 downloads_queue_full` / `downloads_capacity`). FASTA deflines: `>{symbol}|{organism}|{taxid}|{assembly}|{annotation_id}|{transcript_id} {seqid}:{start}-{end}({strand})` (`taxid` is the NCBI taxon ID of the annotation, `NA` when it has none; spaces and `|` inside a field become `_`).
+
+The report starts with `# ` comment lines that say how the download was made, then the column row and one row per gene (read it with `comment="#"` in pandas or `comment.char = "#"` in R; skip the lines starting with `#` otherwise). The FASTA itself has no comment lines, so every tool reads it. The header holds the download id, the index `data_version` and `catalogue_date`, the action, `transcript_rule`, `flank_bp`, `exon_coords`, `on_error` and `max_genes`, where the genes came from (`query.*` fields, `ids` or `loci`; long lists show their first 20 entries), the counts (`genes`, `sequences`, `skipped_genes` with the reasons), the `fasta_record` layout and the whole request as `request_json` (up to 4,000 characters), so the same download can be asked for again. Names and taxon IDs are shown as the API normalised them (names casefolded and sorted). It never holds the NCBI key or the client's address.
 
 **Ops / env** (see `.env.example`; never put the NCBI key in compose):
 
