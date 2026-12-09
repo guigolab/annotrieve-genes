@@ -58,7 +58,8 @@ def run(monkeypatch, capsys, limit, style="429", extra=()):
     srv, base = fake_ncbi(limit, style)
     monkeypatch.setenv("NCBI_API_KEY", KEY)
     try:
-        code = tool.main(["--base-url", base, "--seconds", "1.2", "--pause", "1.1", *extra])
+        code = tool.main(["--base-url", base, "--seconds", "1.2", "--pause", "1.1",
+                         *(extra or ["--min-rate", "10"])])
     finally:
         srv.shutdown()
     out = capsys.readouterr()
@@ -76,8 +77,20 @@ def test_it_finds_the_highest_clean_rate(monkeypatch, capsys, style):
 
 def test_a_key_at_the_default_limit_is_told_to_keep_the_default(monkeypatch, capsys):
     code, out = run(monkeypatch, capsys, limit=11)
-    assert code == 0 and "highest rate with no refusal: 10/s (refused at 15/s)" in out
-    assert "keep NCBI_RATE_PER_S unset" in out
+    assert code == 0 and "highest rate with no refusal: 10/s (refused at 12/s)" in out
+    assert "default limit of about 10/s: keep NCBI_RATE_PER_S unset" in out
+
+
+def test_refusals_right_at_10_with_clean_lower_rates_mean_the_default_limit(monkeypatch, capsys):
+    """The server's real run: 5 of 50 refused at 10/s. Lower rates tell it from a smaller limit."""
+    code, out = run(monkeypatch, capsys, limit=9, extra=["--max-rate", "10"])
+    assert code == 0 and "highest rate with no refusal: 8/s (refused at 10/s)" in out
+    assert "default limit of about 10/s" in out
+
+
+def test_a_key_in_use_elsewhere_is_told_so(monkeypatch, capsys):
+    code, out = run(monkeypatch, capsys, limit=3, extra=["--max-rate", "10"])
+    assert code == 1 and "refused already at 6/s" in out
 
 
 def test_it_stops_at_the_ceiling_it_was_given(monkeypatch, capsys):

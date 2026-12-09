@@ -3,7 +3,8 @@
 
 NCBI's default for a key is 10 requests per second; more is granted per key on request, and
 nothing in the key says which limit it has. This sends a cheap request (``einfo``) at rising
-rates, 5 seconds per rate, and stops at the first rate that NCBI refuses:
+rates (6, 8, 10, 12, 15, 20, 25, 30, 35 per second), 5 seconds per rate, and stops at the first
+rate that NCBI refuses:
 
     set -a; . ./.env; set +a          # NCBI_API_KEY (and NCBI_EMAIL, NCBI_TOOL) from the .env
     python3 tools/check_ncbi_rate.py  # standard library only, nothing to install
@@ -16,8 +17,9 @@ It uses the key's whole budget for about 40 seconds. Anything else that uses the
 It sends at most ``--max-rate`` requests per second (default 35) and stops at the first refusal.
 
 The answer is the highest rate with no refusal at all. Use about 90% of it for
-``NCBI_RATE_PER_S`` in the server's .env (27 for a key that is clean at 30). At 10 or less the
-key has the default limit: leave ``NCBI_RATE_PER_S`` unset.
+``NCBI_RATE_PER_S`` in the server's .env (27 for a key that is clean at 30). A key with the
+default limit is clean at 8 and refused at 10 or 12 (requests are never perfectly evenly spaced,
+so a few refusals right at the limit are normal): leave ``NCBI_RATE_PER_S`` unset.
 """
 from __future__ import annotations
 
@@ -33,7 +35,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-STEPS = (10, 15, 20, 25, 30, 35, 40)
+STEPS = (6, 8, 10, 12, 15, 20, 25, 30, 35, 40)
 
 
 def one_request(url: str, timeout: float) -> str:
@@ -80,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--max-rate", type=int, default=35, help="never send faster than this (default 35)")
+    ap.add_argument("--min-rate", type=int, default=0, help=argparse.SUPPRESS)      # tests
     ap.add_argument("--seconds", type=float, default=5.0, help="seconds per rate (default 5)")
     ap.add_argument("--pause", type=float, default=3.0, help="seconds between rates (default 3)")
     ap.add_argument("--timeout", type=float, default=15.0)
@@ -99,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
 
     clean = 0
     first_refused = None
-    steps = [r for r in STEPS if r <= args.max_rate]
+    steps = [r for r in STEPS if args.min_rate <= r <= args.max_rate]
     print(f"key found; testing {steps} requests/s, {args.seconds:g} s each")
     for n, rate in enumerate(steps):
         if n:
@@ -114,16 +117,16 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         clean = rate
     if clean == 0:
-        print("\nrefused already at the first rate: this key is limited below 10/s, or in use "
-              "elsewhere right now")
+        print(f"\nrefused already at {steps[0]}/s: the key is being used elsewhere right now "
+              "(run it when no download is running), or it is limited far below the default")
         return 1
     print(f"\nhighest rate with no refusal: {clean}/s"
           + (f" (refused at {first_refused}/s)" if first_refused else f" (the {steps[-1]}/s "
                                                                       "ceiling of this run)"))
-    if clean > 10:
+    if clean > 12:
         print(f"suggestion: NCBI_RATE_PER_S={int(clean * 0.9)} in the server's .env")
     else:
-        print("this key behaves like the default 10/s: keep NCBI_RATE_PER_S unset (9/s)")
+        print("this key has the default limit of about 10/s: keep NCBI_RATE_PER_S unset (9/s)")
     return 0
 
 
