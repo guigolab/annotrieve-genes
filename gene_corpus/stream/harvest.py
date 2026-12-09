@@ -41,8 +41,9 @@ from gene_corpus.stream.reader import iter_gff_lines
 # Open-window mid load budget (genes + transcript keys + xref pairs).
 MEMORY_FLUSH_UNITS = 2_000_000
 
-# Commit batched inserts every N flushed loci.
-_COMMIT_EVERY = 500
+# Commit batched inserts every N flushed loci. A commit on the network drive costs ~50 ms (journal
+# and fsync round trips), so the batch is large: a few thousand loci are a few MB at most.
+_COMMIT_EVERY = 5000
 
 # parse_flags bit 0: child Parent matched duplicate gene IDs but none contained it.
 FLAG_ATTACH_MISS = 1
@@ -238,6 +239,11 @@ def _harvest(
     pending_genes: list[GeneRow] = []
     pending_xrefs: list[XrefRow] = []
     pending_keys: set[tuple] = set()       # gene keys of pending_genes (duplicate check)
+    # Hashes of the keys of every gene written so far (pending or committed). A key whose hash is
+    # absent was never written: no query. Only a hash hit (a repeated line, or a collision) is
+    # checked exactly. The shard sits on the network drive, where one SELECT outside a transaction
+    # costs ~5 ms (lock round trips): asking the shard for every gene made a harvest ~15x slower.
+    written_hashes: set[int] = set()
     n_duplicates = 0
     flushes_since_commit = 0
 
@@ -298,13 +304,16 @@ def _harvest(
                 pending_xrefs.append(
                     (local_id, ns, acc, None, origin, via_level)
                 )
-            pending_keys.add((locus.source_gene_id, locus.seqid, locus.start, locus.end,
-                              locus.strand))
+            key = (locus.source_gene_id, locus.seqid, locus.start, locus.end, locus.strand)
+            pending_keys.add(key)
+            written_hashes.add(hash(key))
 
         def is_duplicate(locus: _Locus) -> bool:
             """Same (ID, seqid, start, end, strand) as a gene already written: a repeated line
             (UNIQUE in the shard). The first one is kept."""
             key = (locus.source_gene_id, locus.seqid, locus.start, locus.end, locus.strand)
+            if hash(key) not in written_hashes:
+                return False
             if key in pending_keys:
                 return True
             return conn.execute(

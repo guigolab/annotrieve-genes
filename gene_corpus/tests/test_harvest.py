@@ -531,6 +531,54 @@ def test_a_repeated_gene_line_is_skipped_and_counted(tmp_path, capsys) -> None:
         assert "3 repeated gene line(s) skipped" in capsys.readouterr().err
 
 
+_UNIQUE_GENES = ["##gff-version 3"] + [
+    f"chr{1 + i % 3}\t.\tgene\t{10 * i + 1}\t{10 * i + 9}\t.\t+\t.\tID=g{i};Name=n{i}"
+    for i in range(40)]
+
+
+def _count_gene_lookups(monkeypatch) -> list[str]:
+    """The shard queries issued while harvesting (SELECTs on ``gene``). On the network drive each
+    one costs ~5 ms: a harvest must not ask the shard about every gene."""
+    from gene_corpus.stream import harvest as harvest_mod
+    seen: list[str] = []
+    real = harvest_mod.connect_per_gff
+
+    def traced(path):
+        conn = real(path)
+        conn.set_trace_callback(lambda sql: seen.append(sql) if "SELECT 1 FROM gene" in sql else None)
+        return conn
+
+    monkeypatch.setattr(harvest_mod, "connect_per_gff", traced)
+    return seen
+
+
+def test_distinct_genes_are_never_looked_up_in_the_shard(tmp_path, monkeypatch) -> None:
+    gff = tmp_path / "t.gff"
+    gff.write_text("\n".join(_UNIQUE_GENES) + "\n")
+    lookups = _count_gene_lookups(monkeypatch)
+    for units in (2_000_000, 1):                     # flushed at the end / one by one
+        harvest_annotation(_job(gff), per_gff_root=tmp_path / f"per_gff{units}", memory_flush_units=units)
+        conn = sqlite3.connect(str(shard_sqlite_path(tmp_path / f"per_gff{units}", "test1")))
+        assert conn.execute("SELECT COUNT(*) FROM gene").fetchone()[0] == 40
+    assert lookups == []
+
+
+def test_a_repeated_line_is_still_caught_when_every_hash_collides(tmp_path, monkeypatch) -> None:
+    """The in-memory hashes only say "never written"; a hash hit is checked exactly, so
+    colliding hashes can neither drop a distinct gene nor let a repeated one through."""
+    from gene_corpus.stream import harvest as harvest_mod
+    monkeypatch.setattr(harvest_mod, "hash", lambda _key: 0, raising=False)
+    lookups = _count_gene_lookups(monkeypatch)
+    lines = _UNIQUE_GENES + ["chr1\t.\tgene\t1\t9\t.\t+\t.\tID=g0;Name=again"]   # repeats g0
+    gff = tmp_path / "t.gff"
+    gff.write_text("\n".join(lines) + "\n")
+    harvest_annotation(_job(gff), per_gff_root=tmp_path / "per_gff", memory_flush_units=1)
+    conn = sqlite3.connect(str(shard_sqlite_path(tmp_path / "per_gff", "test1")))
+    ids = [r[0] for r in conn.execute("SELECT source_gene_id FROM gene ORDER BY local_id")]
+    assert ids == [f"g{i}" for i in range(40)]
+    assert lookups                                    # collisions went to the exact check
+
+
 def test_a_gff_not_sorted_by_start_keeps_every_child_when_flushed(tmp_path, capsys) -> None:
     """All gene lines first, then all CDS: a flush inside the seqid writes genes whose CDS come
     later. The harvest notices and runs again without flushing inside a seqid."""
