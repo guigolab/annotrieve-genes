@@ -823,7 +823,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="warn (in sync_status.json) when the report lost more than this "
                          "share of the previous report's annotations; the drop is mirrored all "
                          "the same (default 0.10)")
-    ap.add_argument("--harvest-workers", type=int, default=1, choices=(1, 2))
+    ap.add_argument("--harvest-workers", type=int, default=2, choices=(1, 2),
+                    help="GFFs harvested at once, each in a process of its own capped at "
+                         "2000 / workers MB (default 2: 1000 MB each, 2 GB step budget)")
     ap.add_argument("--memory-flush-units", type=int, default=200_000,
                     help="harvest locus window (lower = less memory; default 200000)")
     ap.add_argument("--sidecar-workers", type=int, default=2)
