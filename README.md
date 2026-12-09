@@ -246,7 +246,7 @@ columns (1,000,000 gene rows) took about 1.3 s and 30 MB of RAM, and a 1.2 MB re
 
 Ask for up to **1,000** CDS, transcript or protein sequences. The work runs in **one queue for the whole service** (one download at a time, because of the NCBI request budget), so a request never waits on the connection. The body is described below.
 
-**Body** (also accepted by `POST /transcripts`). Exactly one source of genes:
+**Body** (also accepted by `POST /transcripts`). Exactly one source of genes (`query`, `loci`, `items` or `ids`):
 
 ```json
 {"query": {"names": ["tp53"], "include_taxids": [40674], "alias": "suggest"}, "action": "cds", "transcript": "longest"}
@@ -254,16 +254,20 @@ Ask for up to **1,000** CDS, transcript or protein sequences. The work runs in *
 ```json
 {"loci": ["2fcd45eb...:1043", {"locus_ref": "a1b2...:77", "transcript_id": "ENST00000269305"}], "action": "protein"}
 ```
+```json
+{"ids": {"2fcd45eb...": ["gene-TP53", "LOC100506", "NM_000546.6"], "a1b2c3d4...": ["WBGene00000001"]}, "action": "cds"}
+```
 
 | Field | Meaning |
 | --- | --- |
 | `query` | same fields as `/loci` |
 | `loci` | `locus_ref` strings (`annotation_id:local_id`), or objects with a pinned `transcript_id` (skips the rule) |
+| `ids` | your own IDs, grouped by annotation: `{annotation_id: [id, ...]}`, so an annotation ID is written once however many IDs it has (at most 5,000 IDs in all). An ID is the GFF gene `ID` as it is in the file (`gene-TP53`), a locus tag, or a gene, transcript or protein accession (`geneid`, `ensembl`, `refseq_transcript`, `protein_id`, ...); IDs with the RefSeq/Ensembl feature prefix (`rna-NM_1`, `transcript:ENST1`) work too. They are looked up in each annotation's gene shard, so **the gene needs no name** and need not be in the loci index. A transcript accession also picks that transcript (like a pinned `transcript_id`); other IDs use the `transcript` rule. An ID that names no gene gives `id_not_found`, one that names several genes of the annotation `id_ambiguous` (use its `locus_ref` instead), an annotation not in the index `annotation_not_found`, one without a gene shard `gene_shard_unavailable` (503); each is a row in the report and, with `on_error=fail` (the default), ends the request. Gene symbols and aliases are not IDs: use `query` for them |
 | `action` | `cds`, `transcript`, `protein` or `genomic` (the whole transcript span, introns included, as `gffread -u`; required). `buffer_bp` (flank) works with `transcript` and `genomic`; `include_exon_coords` does not apply to `genomic` |
 | `transcript` | preset (`longest` default, `longest_spliced`, `longest_cds`, `shortest_cds`, `most_exons`, `fewest_exons`, `all`) or a rule `{"rank_by": ["coding:desc", "cds_len:desc"], "require": ["coding", "tag:basic", "biotype:protein_coding"], "keep": 1}`. Rank keys: `coding`, `cds_len`, `spliced_len`, `span`, `n_exons`, `utr_len`, each `:asc` or `:desc`. Ties go to the lowest transcript id, so a request is reproducible. |
 | `buffer_bp` | extra flank, only with `action=transcript` |
 | `include_exon_coords` | bool |
-| `on_error` | `skip` (default for `query`) or `fail` (default for `loci`); skipped genes are listed in the report |
+| `on_error` | `skip` (default for `query`) or `fail` (default for `loci` and `ids`); skipped genes are listed in the report |
 | `max_genes` | cap for a `query`; over the cap the request is refused, never silently cut |
 
 `POST /transcripts` (and `GET /genes/{locus_ref}/transcripts` for one gene) lists every candidate transcript with its metrics and the one the rule selects, plus a `loci` list ready to post here.

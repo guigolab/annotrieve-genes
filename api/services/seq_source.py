@@ -13,7 +13,7 @@ from helpers.presence import (
     presence_enabled,
     presence_reader,
 )
-from services.seq_genes import build_loci_query, query_genes, ref_genes
+from services.seq_genes import build_loci_query, id_genes, query_genes, ref_genes
 from services.seq_request import SeqRequest
 from services.seq_resolve import SeqError
 from services.terms import term_echo
@@ -56,7 +56,7 @@ class Source:
                     self.q = build_loci_query(self.pres, self.reader, self.data_version, req)
                 except QueryError:
                     raise
-            else:
+            elif req.ids is None:
                 self.ref = open_ref_connection()
         except SeqError:
             self.close()
@@ -83,6 +83,8 @@ class Source:
         if self.q is not None:
             for gene in query_genes(self.pres, self.loci, self.reader, self.q):
                 yield gene.locus_ref, gene, ""
+        elif self.req.ids is not None:
+            yield from id_genes(self.pres, self.reader, self.req.ids)
         else:
             for entry, gene, reason in ref_genes(self.pres, self.loci, self.ref, self.reader,
                                                  self.req.loci):

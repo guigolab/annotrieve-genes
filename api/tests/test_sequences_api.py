@@ -1277,3 +1277,111 @@ def test_polling_reuses_one_queue_scan_per_second_and_a_runner_pass_scans_once(
     running: dict = {}
     assert seq_runner._fill(running, False, _t.Event(), set()) == 2
     assert sorted(running) == sorted(ids[:2]) and len(scans) == 1  # two starts, one scan
+
+
+# ---------------------------------------------------------------- ids: the client's own IDs
+
+def _shard(work: Path, aid: str) -> sqlite3.Connection:
+    return sqlite3.connect(work / "per_gff" / aid / "genes.sqlite")
+
+
+@pytest.fixture()
+def ids_client(seq_client, monkeypatch):
+    """seq_client with the gene shards readable, and some identifiers added to 'nonames'
+    (a shard the loci index has no name for): locus tag, transcript accession, and a second
+    locus that repeats the GFF ID ``gene-1``."""
+    from settings import settings
+    client, work = seq_client
+    monkeypatch.setattr(settings, "GENE_CORPUS_DIR", str(work))
+    conn = _shard(work, "nonames")
+    conn.executemany("INSERT INTO gene_xref VALUES (?,?,?,?,?,?)", [
+        (1, "locus_tag", "LT_0001", None, "gff", 0),
+        (1, "refseq_transcript", "tx1b", None, "gff", 1),
+    ])
+    conn.commit()
+    conn.close()
+    return client, work
+
+
+def _tx(fasta: str) -> list[str]:
+    return [h.split("|")[4].split()[0] for h in headers(fasta)]
+
+
+def test_ids_find_genes_the_loci_index_has_no_name_for(ids_client):
+    client, _ = ids_client
+    by_name = dl(client, {"action": "cds", "query": {"names": ["gene-1"], "alias": "off"}})
+    assert by_name.status_code == 404 and by_name.json()["detail"]["code"] == "no_genes_matched"
+    r = dl(client, {"action": "cds", "ids": {"nonames": ["gene-1"]}})
+    assert r.status_code == 200, r.text
+    assert r.headers["X-Gene-Count"] == "1" and r.headers["X-Sequence-Count"] == "1"
+    rows = [ln.split("\t") for ln in report(client, r).strip().splitlines()[1:]]
+    assert [(c[0], c[3]) for c in rows] == [("nonames:1", "ok")]
+    assert "chr1:100-150(+)" in headers(r.text)[0]
+
+
+def test_ids_take_one_annotation_many_ids_and_several_annotations(ids_client):
+    client, _ = ids_client
+    r = dl(client, {"action": "cds", "ids": {"nonames": ["gene-1"], "ann0": ["gene-1", "gene-2"]}})
+    assert r.status_code == 200 and r.headers["X-Gene-Count"] == "3"
+    # Order: annotations sorted, ids as given; a repeated id counts once.
+    again = dl(client, {"action": "cds",
+                        "ids": {"ann0": ["gene-1", "gene-2", "gene-1"], "nonames": ["gene-1"]}})
+    assert again.headers["X-Download-Id"] == r.headers["X-Download-Id"]
+
+
+def test_ids_match_locus_tags_and_pick_a_transcript_from_a_transcript_accession(ids_client):
+    client, _ = ids_client
+    tag = dl(client, {"action": "cds", "ids": {"nonames": ["LT_0001"]}})
+    assert _tx(tag.text) == ["tx1a"]                                     # the rule: longest CDS
+    pinned = dl(client, {"action": "cds", "ids": {"nonames": ["tx1b"]}})
+    assert _tx(pinned.text) == ["tx1b"]                                  # the accession picks it
+    prefixed = dl(client, {"action": "cds", "ids": {"nonames": ["rna-tx1b"]}})
+    assert _tx(prefixed.text) == ["tx1b"]                                # ...also with the GFF prefix
+
+
+def test_ids_that_resolve_to_nothing_or_to_several_genes(ids_client):
+    client, work = ids_client
+    conn = _shard(work, "nonames")
+    conn.execute("INSERT INTO gene (local_id, source_gene_id, feature_type, seqid, start, end, strand,"
+                 " parse_flags) VALUES (9, 'gene-1', 'gene', 'chr2', 5, 9, 1, 0)")
+    conn.commit()
+    conn.close()
+    missing = dl(client, {"action": "cds", "ids": {"nonames": ["nope"]}})
+    assert missing.status_code == 404 and missing.json()["detail"]["code"] == "id_not_found"
+    twice = dl(client, {"action": "cds", "ids": {"nonames": ["gene-1"]}})
+    assert twice.status_code == 422 and twice.json()["detail"]["code"] == "id_ambiguous"
+    skip = dl(client, {"action": "cds", "on_error": "skip",
+                       "ids": {"nonames": ["gene-1", "nope"], "ann0": ["gene-2"], "ghost": ["gene-1"]}})
+    assert skip.status_code == 200 and skip.headers["X-Skipped-Count"] == "3"
+    rows = [ln.split("\t") for ln in report(client, skip).strip().splitlines()[1:]]
+    assert sorted((c[0], c[7]) for c in rows) == [
+        ("ann0:2", ""), ("ghost:gene-1", "annotation_not_found"),
+        ("nonames:gene-1", "id_ambiguous"), ("nonames:nope", "id_not_found")]
+
+
+def test_ids_say_so_when_an_annotation_has_no_gene_shard(ids_client):
+    import shutil
+    client, work = ids_client
+    shutil.rmtree(work / "per_gff" / "ann3")
+    r = dl(client, {"action": "cds", "ids": {"ann3": ["gene-1"]}})
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "gene_shard_unavailable"
+
+
+def test_ids_body_is_validated(ids_client):
+    client, _ = ids_client
+    def code(body):
+        r = dl(client, {"action": "cds", **body})
+        return r.status_code, r.json()["detail"]["code"]
+    assert code({"ids": {}}) == (422, "items_required")
+    assert code({"ids": {"nonames": []}}) == (422, "items_required")
+    assert code({"ids": ["gene-1"]})[0] == 422
+    assert code({"ids": {"nonames": [1]}})[0] == 422
+    assert code({"ids": {"nonames": ["gene-1"]}, "loci": ["nonames:1"]}) == (422, "exactly_one_source")
+    assert code({"ids": {"nonames": [f"g{i}" for i in range(5001)]}}) == (422, "too_many_items")
+
+
+def test_ids_dry_run_counts_without_a_download(ids_client):
+    client, _ = ids_client
+    est = estimate(client, {"action": "cds", "ids": {"ann0": ["gene-1", "gene-2"]}}).json()
+    assert est["n_genes"] == 2 and est["n_sequences"] == 2 and est["n_skipped"] == 0
+    assert client.get("/downloads/quota").json()["used"] == 0

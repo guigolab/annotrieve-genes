@@ -68,10 +68,11 @@ POST_RESPONSES = {
                          "stored for an equal request (same body as GET /downloads/{id})."},
     202: {"description": "Queued (or already queued/running for an equal request). "
                          "`Location` is the status URL; poll it with `Retry-After`."},
-    404: {**_ERR, "description": "`no_genes_matched`, or a pinned/unknown locus (loci mode, on_error=fail)"},
+    404: {**_ERR, "description": "`no_genes_matched`, or a pinned/unknown locus or ID (loci and ids "
+                                 "modes, on_error=fail)"},
     413: {**_ERR, "description": "`too_many_genes` or `too_many_sequences` (over the limit of one download)"},
     422: {**_ERR, "description": "Invalid request (`validation_error`, `exactly_one_source`, "
-                                 "`unknown_rank_key`, `invalid_locus_ref`, `invalid_ncbi_api_key`, "
+                                 "`unknown_rank_key`, `invalid_locus_ref`, `invalid_ncbi_api_key`, `id_ambiguous`, "
                                  "...)"},
     429: {**_ERR, "description": "`too_many_active_downloads` or `daily_quota_exceeded` for this "
                                  "client IP (see `Retry-After` and GET /downloads/quota)"},
@@ -127,7 +128,7 @@ class TranscriptPlan(BaseModel):
 
 
 class DownloadBody(BaseModel):
-    """Exactly one of ``query``, ``loci`` or ``items`` selects the genes."""
+    """Exactly one of ``query``, ``loci``, ``items`` or ``ids`` selects the genes."""
 
     model_config = ConfigDict(extra="forbid")     # a typo'd field is an error, not silently ignored
 
@@ -139,6 +140,14 @@ class DownloadBody(BaseModel):
         None, description="'annotation_id:local_id' strings or {locus_ref, transcript_id} objects")
     items: list[Any] | None = Field(
         None, description="legacy: {annotation_id, local_id, transcript_id} objects")
+    ids: dict[str, list[str]] | None = Field(
+        None, description=(
+            "your own IDs, grouped by annotation: {annotation_id: [id, ...]}. An ID is a GFF gene "
+            "ID, a locus tag, or a gene, transcript or protein accession of that annotation; it is "
+            "looked up in the annotation's gene shard, so the gene need not have a name. A "
+            "transcript accession also picks that transcript. An ID that names no gene "
+            "(`id_not_found`) or several (`id_ambiguous`) is reported per ID, and fails the "
+            "request unless `on_error` is `skip`. At most 5000 IDs."))
     transcript: str | dict[str, Any] | None = Field(
         None, description="preset (longest, longest_spliced, longest_cds, shortest_cds, "
                           "most_exons, fewest_exons, all) or {rank_by, require, keep}")

@@ -2,6 +2,9 @@
 
 Exactly one source of genes:
 
+- ``ids``: ``{annotation_id: [id, ...]}``; the ids are the client's own (a GFF gene ID, locus tag,
+  gene, transcript or protein accession) and are resolved in each annotation's gene shard, so they
+  need not be in the loci index; one annotation ID is written once for all its ids;
 - ``query``: the fields of ``/loci`` (names, include_taxids, exclude_taxids, alias,
   annotation_ids, case_sensitive);
 - ``loci``: a list of ``"annotation_id:local_id"`` strings or objects
@@ -56,6 +59,7 @@ class SeqRequest:
     max_genes: int
     query: dict | None = None
     loci: tuple[LociEntry, ...] | None = None
+    ids: tuple[tuple[str, tuple[str, ...]], ...] | None = None    # (annotation_id, its ids), sorted
 
     @property
     def can_give_several_per_gene(self) -> bool:
@@ -75,6 +79,7 @@ class SeqRequest:
             "query": self.query,
             "loci": None if self.loci is None else [
                 [e.annotation_id, e.local_id, e.transcript_id] for e in self.loci],
+            "ids": None if self.ids is None else [[a, list(i)] for a, i in self.ids],
         }
 
     def result_id(self, data_version: str) -> str:
@@ -148,6 +153,35 @@ def _entries(raw: Any, field: str) -> tuple[LociEntry, ...]:
     return tuple(out)
 
 
+def _ids(raw: Any) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """``{annotation_id: [id, ...]}`` -> sorted ``((annotation_id, (id, ...)), ...)``, ids de-duplicated."""
+    if not isinstance(raw, dict) or not raw:
+        raise _bad("ids must be a non-empty object {annotation_id: [id, ...]}", "items_required",
+                   field="ids")
+    out: list[tuple[str, tuple[str, ...]]] = []
+    total = 0
+    for annotation_id, values in raw.items():
+        aid = _text(annotation_id, "annotation_id")
+        if not isinstance(values, list) or not values:
+            raise _bad("each annotation needs a non-empty list of ids", "items_required",
+                       field="ids", annotation_id=aid)
+        seen: dict[str, None] = {}
+        for value in values:
+            if not isinstance(value, str):
+                raise _bad("ids must be strings", "validation_error", field="ids",
+                           annotation_id=aid)
+            seen[_text(value, "id")] = None
+        total += len(seen)
+        if total > MAX_LOCI_ENTRIES:
+            raise _bad(f"at most {MAX_LOCI_ENTRIES} ids allowed", "too_many_items",
+                       max_items=MAX_LOCI_ENTRIES)
+        out.append((aid, tuple(seen)))
+    merged: dict[str, dict[str, None]] = {}
+    for aid, values in out:                  # two keys that differ only by blanks become one
+        merged.setdefault(aid, {}).update(dict.fromkeys(values))
+    return tuple((aid, tuple(vals)) for aid, vals in sorted(merged.items()))
+
+
 def _int_list(raw: Any, field: str) -> list[int]:
     if raw is None:
         return []
@@ -219,9 +253,10 @@ def _query(raw: Any) -> dict:
 def parse_request(body: dict) -> SeqRequest:
     if not isinstance(body, dict):
         raise _bad("request body must be a JSON object", "validation_error")
-    sources = [k for k in ("query", "loci", "items") if body.get(k) is not None]
+    sources = [k for k in ("query", "loci", "items", "ids") if body.get(k) is not None]
     if len(sources) != 1:
-        raise _bad("give exactly one of query, loci or items", "exactly_one_source", got=sources)
+        raise _bad("give exactly one of query, loci, items or ids", "exactly_one_source",
+                   got=sources)
     source = sources[0]
 
     action_raw = body.get("action")
@@ -271,5 +306,6 @@ def parse_request(body: dict) -> SeqRequest:
         on_error=on_error,
         max_genes=max_genes,
         query=_query(body["query"]) if source == "query" else None,
-        loci=_entries(body[source], source) if source != "query" else None,
+        loci=_entries(body[source], source) if source in ("loci", "items") else None,
+        ids=_ids(body["ids"]) if source == "ids" else None,
     )

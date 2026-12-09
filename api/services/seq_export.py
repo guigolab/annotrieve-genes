@@ -45,7 +45,8 @@ MANIFEST_COLUMNS = ("locus_ref", "annotation_id", "symbol", "status", "transcrip
                     "n_candidates", "reason", "seq_length", "message")
 _STATUS_BY_REASON = {
     "transcript_not_found": 404, "gff_unavailable": 404, "annotation_not_found": 404,
-    "locus_not_found": 404, "ncbi_error": 502, "ncbi_sequence_truncated": 502,
+    "locus_not_found": 404, "id_not_found": 404, "gene_shard_unavailable": 503,
+    "ncbi_error": 502, "ncbi_sequence_truncated": 502,
 }
 
 # (locus_ref, gene or None, reason if the gene could not even be looked up)

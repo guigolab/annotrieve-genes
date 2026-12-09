@@ -169,7 +169,7 @@
       },
       "DownloadBody": {
         "additionalProperties": false,
-        "description": "Exactly one of ``query``, ``loci`` or ``items`` selects the genes.",
+        "description": "Exactly one of ``query``, ``loci``, ``items`` or ``ids`` selects the genes.",
         "properties": {
           "action": {
             "anyOf": [
@@ -187,6 +187,24 @@
             "default": 0,
             "title": "Buffer Bp",
             "type": "integer"
+          },
+          "ids": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "your own IDs, grouped by annotation: {annotation_id: [id, ...]}. An ID is a GFF gene ID, a locus tag, or a gene, transcript or protein accession of that annotation; it is looked up in the annotation's gene shard, so the gene need not have a name. A transcript accession also picks that transcript. An ID that names no gene (`id_not_found`) or several (`id_ambiguous`) is reported per ID, and fails the request unless `on_error` is `skip`. At most 5000 IDs.",
+            "title": "Ids"
           },
           "include_exon_coords": {
             "default": false,
@@ -1616,13 +1634,13 @@
             "description": "Queued (or already queued/running for an equal request). `Location` is the status URL; poll it with `Retry-After`."
           },
           "404": {
-            "description": "`no_genes_matched`, or a pinned/unknown locus (loci mode, on_error=fail)"
+            "description": "`no_genes_matched`, or a pinned/unknown locus or ID (loci and ids modes, on_error=fail)"
           },
           "413": {
             "description": "`too_many_genes` or `too_many_sequences` (over the limit of one download)"
           },
           "422": {
-            "description": "Invalid request (`validation_error`, `exactly_one_source`, `unknown_rank_key`, `invalid_locus_ref`, `invalid_ncbi_api_key`, ...)"
+            "description": "Invalid request (`validation_error`, `exactly_one_source`, `unknown_rank_key`, `invalid_locus_ref`, `invalid_ncbi_api_key`, `id_ambiguous`, ...)"
           },
           "429": {
             "description": "`too_many_active_downloads` or `daily_quota_exceeded` for this client IP (see `Retry-After` and GET /downloads/quota)"

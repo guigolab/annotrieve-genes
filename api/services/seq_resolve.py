@@ -19,7 +19,7 @@ from helpers.gff_slice import TranscriptModel, load_features_from_lines, resolve
 from helpers.tabix_fetch import FetchError, TabixCache
 from helpers.transcript_select import Candidate, Rule, gene_extent, list_candidates, select_transcripts
 from helpers.windows import GenomicWindow
-from services.seq_genes import Gene
+from services.seq_genes import Gene, strip_id_prefix
 from settings import settings
 
 
@@ -148,7 +148,11 @@ class GeneResolver:
         cands = list_candidates(feats, gene.gene_id)
         res.candidates, res.n_candidates = cands, len(cands)
         if gene.pinned:
-            match = [c for c in cands if c.transcript_id == gene.pinned]
+            # A pin may come as the xref accession (``NM_1``) while the GFF feature ID carries
+            # the source's prefix (``rna-NM_1``): compare both without it.
+            want = strip_id_prefix(gene.pinned)
+            match = [c for c in cands
+                     if c.transcript_id == gene.pinned or strip_id_prefix(c.transcript_id) == want]
             if not match:
                 return res.fail("transcript_not_found",
                                 f"transcript {gene.pinned!r} not found in the gene's GFF slice")
