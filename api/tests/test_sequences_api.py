@@ -181,8 +181,8 @@ def test_query_sync_fasta_headers_manifest_and_cache(seq_client):
     manifest = report(client, r)
     assert r.headers["X-Sequence-Count"] == "5" and r.headers["X-Skipped-Count"] == "0", manifest
     hs = headers(r.text)
-    assert len(hs) == 5 and all(h.startswith("tp53|Homo_sapiens|GCF_000001405.40|ann") for h in hs)
-    assert all(h.split("|")[4].split()[0] == "tx1a" for h in hs)          # longest CDS (41 > 32)
+    assert len(hs) == 5 and all(h.startswith("tp53|Homo_sapiens|9606|GCF_000001405.40|ann") for h in hs)
+    assert all(h.split("|")[5].split()[0] == "tx1a" for h in hs)          # longest CDS (41 > 32)
     assert "chr1:100-150(+)" in hs[0]
     lines = manifest.strip().splitlines()
     assert lines[0].split("\t")[:5] == ["locus_ref", "annotation_id", "symbol", "status", "transcript_id"]
@@ -197,12 +197,12 @@ def test_transcript_rules(seq_client):
     client, _ = seq_client
     base = {"query": {"names": ["tp53"], "alias": "off"}, "action": "cds"}
     most = dl(client, {**base, "transcript": "most_exons"})
-    assert {h.split("|")[4].split()[0] for h in headers(most.text)} == {"tx1b"}
+    assert {h.split("|")[5].split()[0] for h in headers(most.text)} == {"tx1b"}
     allt = dl(client, {**base, "transcript": "all"})
     assert len(headers(allt.text)) == 10 and allt.headers["X-Sequence-Count"] == "10"
     custom = dl(client, {**base, "transcript": {
         "rank_by": ["cds_len:asc"], "require": ["coding"], "keep": 1}})
-    assert {h.split("|")[4].split()[0] for h in headers(custom.text)} == {"tx1b"}
+    assert {h.split("|")[5].split()[0] for h in headers(custom.text)} == {"tx1b"}
 
 
 def test_loci_mode_pinned_transcript_and_fail_by_default(seq_client):
@@ -210,7 +210,7 @@ def test_loci_mode_pinned_transcript_and_fail_by_default(seq_client):
     aid = client.post("/transcripts", json=TP53).json()["genes"][0]["annotation_id"]
     ok = dl(client, {"action": "transcript",
                                          "loci": [{"locus_ref": f"{aid}:1", "transcript_id": "tx1b"}]})
-    assert ok.status_code == 200 and headers(ok.text)[0].split("|")[4].split()[0] == "tx1b"
+    assert ok.status_code == 200 and headers(ok.text)[0].split("|")[5].split()[0] == "tx1b"
     bad = dl(client, {"action": "cds", "loci": [f"{aid}:1", "nope:1"]})
     assert bad.status_code == 404
     assert bad.json()["detail"]["code"] == "annotation_not_found"
@@ -254,7 +254,7 @@ def test_plan_lists_candidates_and_a_postable_selection(seq_client):
     assert g["transcripts"][1]["n_exons"] == 2 and g["rule"] == "most_exons"
     again = dl(client, {"action": "cds", "loci": plan["loci"]})
     assert again.status_code == 200 and again.headers["X-Sequence-Count"] == "5"
-    assert {h.split("|")[4].split()[0] for h in headers(again.text)} == {"tx1b"}
+    assert {h.split("|")[5].split()[0] for h in headers(again.text)} == {"tx1b"}
 
 
 def test_estimate_and_limits(seq_client):
@@ -530,7 +530,7 @@ def test_request_order_is_kept_when_genes_are_resolved_by_annotation(seq_client)
     plan = client.post("/transcripts", json=TP53).json()
     refs = [g["locus_ref"] for g in plan["genes"]][::-1]           # reverse: annotation order differs
     r = dl(client, {"action": "cds", "loci": refs})
-    got = [h.split("|")[3] for h in headers(r.text)]
+    got = [h.split("|")[4] for h in headers(r.text)]
     assert got == [ref.split(":")[0] for ref in refs]
 
 
@@ -1304,7 +1304,7 @@ def ids_client(seq_client, monkeypatch):
 
 
 def _tx(fasta: str) -> list[str]:
-    return [h.split("|")[4].split()[0] for h in headers(fasta)]
+    return [h.split("|")[5].split()[0] for h in headers(fasta)]
 
 
 def test_ids_find_genes_the_loci_index_has_no_name_for(ids_client):
@@ -1385,3 +1385,15 @@ def test_ids_dry_run_counts_without_a_download(ids_client):
     est = estimate(client, {"action": "cds", "ids": {"ann0": ["gene-1", "gene-2"]}}).json()
     assert est["n_genes"] == 2 and est["n_sequences"] == 2 and est["n_skipped"] == 0
     assert client.get("/downloads/quota").json()["used"] == 0
+
+
+@pytest.mark.parametrize("taxid,field", [(9606, "9606"), (0, "NA"), (None, "NA")])
+def test_the_defline_carries_the_taxon_id_after_the_organism(taxid, field):
+    from types import SimpleNamespace
+    from services.seq_export import _defline
+    gene = SimpleNamespace(symbol="TP53", gene_id="g1", organism="Homo sapiens", taxid=taxid,
+                           accession="GCF_000001405.40", annotation_id="ann1", seqid="chr17")
+    res = SimpleNamespace(gene=gene, models={"NM_1": SimpleNamespace(start=10, end=99, strand="-")})
+    assert _defline(res, "NM_1", 0) == (
+        f"TP53|Homo_sapiens|{field}|GCF_000001405.40|ann1|NM_1 chr17:10-99(-)")
+    assert _defline(res, "NM_1", 50).endswith(" chr17:10-99(-) buffer=50")

@@ -76,7 +76,8 @@ def _defline(res: Resolved, tid: str, buffer_bp: int) -> str:
     tail = f" {g.seqid}:{model.start}-{model.end}({model.strand})"
     if buffer_bp:
         tail += f" buffer={buffer_bp}"
-    return "|".join((_clean(g.symbol or g.gene_id), _clean(g.organism), _clean(g.accession),
+    return "|".join((_clean(g.symbol or g.gene_id), _clean(g.organism),
+                     str(g.taxid) if g.taxid else "NA", _clean(g.accession),
                      _clean(g.annotation_id), _clean(tid))) + tail
 
 

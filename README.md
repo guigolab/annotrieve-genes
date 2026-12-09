@@ -282,7 +282,7 @@ Ask for up to **1,000** CDS, transcript or protein sequences. The work runs in *
 | Cancel or delete | `DELETE /downloads/{id}` | `204`; only the client that asked |
 | Your quota | `GET /downloads/quota` | `limit`, `used`, `remaining`, `resets_at`, `active` |
 
-Limits per client IP: 10 new downloads per rolling 24 hours (`429 daily_quota_exceeded`, with `Retry-After`) and 2 waiting or running at once (`429 too_many_active_downloads`). Files are removed 10 minutes after the first complete download, 2 hours after `done` if never fetched, 1 hour after a failure. The store holds at most 100 downloads and the queue 50 (`503 downloads_queue_full` / `downloads_capacity`). FASTA deflines: `>{symbol}|{organism}|{assembly}|{annotation_id}|{transcript_id} {seqid}:{start}-{end}({strand})`.
+Limits per client IP: 10 new downloads per rolling 24 hours (`429 daily_quota_exceeded`, with `Retry-After`) and 2 waiting or running at once (`429 too_many_active_downloads`). Files are removed 10 minutes after the first complete download, 2 hours after `done` if never fetched, 1 hour after a failure. The store holds at most 100 downloads and the queue 50 (`503 downloads_queue_full` / `downloads_capacity`). FASTA deflines: `>{symbol}|{organism}|{taxid}|{assembly}|{annotation_id}|{transcript_id} {seqid}:{start}-{end}({strand})` (`taxid` is the NCBI taxon ID of the annotation, `NA` when it has none; spaces and `|` inside a field become `_`).
 
 **Ops / env** (see `.env.example`; never put the NCBI key in compose):
 
