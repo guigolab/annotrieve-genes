@@ -270,3 +270,59 @@ def test_corrupt_state_does_not_stall(tmp_path):
     t0 = time.time()
     lim.acquire()
     assert time.time() - t0 < 1.0
+
+
+def test_running_downloads_split_the_budget_equally():
+    from helpers.ncbi_eutils import ShareGroup
+    g = ShareGroup(27.0)
+    assert abs(g.interval() - 1 / 27) < 1e-9                    # nobody running: the whole budget
+    g.join()
+    assert abs(g.interval() - 1 / 27) < 1e-9                    # one alone gets all of it
+    g.join()
+    assert abs(g.interval() - 2 / 27) < 1e-9                    # two: half each
+    g.join()
+    assert abs(g.interval() - 3 / 27) < 1e-9                    # three: a third each
+    g.leave()
+    g.leave()
+    assert abs(g.interval() - 1 / 27) < 1e-9 and g.members == 1
+    g.leave()
+    g.leave()                                                    # never below zero
+    assert g.members == 0
+    assert ShareGroup(0.0).interval() == 0.0                    # no limit set: no share either
+
+
+def test_a_download_keeps_to_its_share_and_speeds_up_when_alone():
+    from concurrent.futures import ThreadPoolExecutor
+    from helpers.ncbi_eutils import ShareGroup
+    base = NcbiEutilsClient(rate_per_sec=1000, cache_mb=0)       # a loose pool: only the shares limit
+    g = ShareGroup(40.0)
+    a, b = base.with_share(g), base.with_share(g)
+    g.join()
+    g.join()                                                     # two running: 20 req/s each
+
+    def burst(client, n=7):
+        t0 = time.monotonic()
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda _: client._bucket.acquire(), range(n)))
+        return time.monotonic() - t0
+
+    with ThreadPoolExecutor(2) as outer:
+        took = list(outer.map(burst, [a, b]))
+    assert all(t >= 6 / 20.0 * 0.9 for t in took), took          # 6 gaps of 50 ms each
+    g.leave()                                                    # b ends: a gets all 40 req/s
+    time.sleep(0.2)                                              # a's spacing already queued
+    t = burst(a, 13)
+    assert 12 / 40.0 * 0.9 <= t < 12 / 20.0, t
+    a.close()
+    b.close()
+    base.close()
+
+
+def test_a_share_client_is_not_a_users_key_client():
+    from helpers.ncbi_eutils import ShareGroup
+    base = NcbiEutilsClient(rate_per_sec=1000, cache_mb=0)
+    shared = base.with_share(ShareGroup(10.0))
+    assert not shared.spends_users_key
+    assert base.with_key("k" * 36).spends_users_key
+    shared.close()
+    base.close()

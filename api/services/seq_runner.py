@@ -147,6 +147,7 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
     t0 = time.monotonic()
     owner, charge = first.get("owner"), True  # runner time is charged to the client, unless cancelled
     keep_key = False
+    share = None
     try:
         waited = max(0.0, time.time() - float(first.get("created") or time.time()))
         attempts = int(first.get("attempts") or 0)
@@ -159,6 +160,11 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
                 raise SeqError("ncbi_key_lost", "the server restarted and no longer holds your NCBI "
                                "API key; ask for the download again with the key", status=409)
             client, threads = client.with_key(api_key), int(settings.NCBI_USER_KEY_WORKERS)
+        else:
+            # The downloads running on the service's key split its request budget equally.
+            share = client.share_group()
+            client = client.with_share(share)
+            share.join()
         src = None
         try:
             src = Source(req)
@@ -181,6 +187,8 @@ def run_download(rid: str, *, interruptible: bool = False, claimed: dict | None 
                                 catalogue_date=src.catalogue_date)
             data_version = src.data_version
         finally:
+            if share is not None:
+                share.leave()
             if src is not None:
                 src.close()
             if client is not get_ncbi_client():

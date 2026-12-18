@@ -82,11 +82,12 @@ class Settings:
     NCBI_API_KEY: str = os.getenv("NCBI_API_KEY", "")
     NCBI_EMAIL: str = os.getenv("NCBI_EMAIL", "annotrieve-xrefs@crg.eu")
     NCBI_TOOL: str = os.getenv("NCBI_TOOL", "annotrieve-genes")
-    # Fetch threads of one download. One request takes about half a second, so using a rate of R/s
-    # needs about R/2 threads.
-    NCBI_WORKERS: int = _env_int("NCBI_WORKERS", 16)
+    # Fetch threads of one download. A request takes 0.5 to 1 s, so a download alone on a rate of
+    # R/s needs R to R/2 threads to use all of it (27/s: up to 27). The rate limiter paces them.
+    NCBI_WORKERS: int = _env_int("NCBI_WORKERS", 32)
     NCBI_USER_KEY_WORKERS: int = _env_int("NCBI_USER_KEY_WORKERS", 8)
-    # Requests per second of the service's own key, for all its downloads together. 0 = 9 with a
+    # Requests per second of the service's own key, for all its downloads together; the running
+    # downloads split it equally (one alone gets it all, three get a third each). 0 = 9 with a
     # key, 2.5 without (NCBI's defaults, minus a margin). Raise only as far as NCBI granted.
     NCBI_RATE_PER_S: float = _env_float("NCBI_RATE_PER_S", 0.0)
     # Requests per second of a key a user brings (NCBI's default limit per key is 10).

@@ -348,3 +348,22 @@ def test_a_refused_service_key_is_not_blamed_on_the_user(keyed, monkeypatch):
     run_pending_once()
     st = client.get(f"/downloads/{rid}").json()
     assert st["error"]["code"] == "ncbi_unavailable" and KEY_B not in str(st)
+
+
+def test_downloads_on_the_service_key_split_its_budget_while_they_run(keyed, monkeypatch):
+    from helpers.ncbi_eutils import get_ncbi_client
+    client, ncbi, limits = keyed
+    stop_runner()
+    limits.SEQUENCES_IP_MAX_ACTIVE = 0
+    monkeypatch.setattr(settings_mod.settings, "DOWNLOADS_SERVER_SLOTS", 2)
+    ids = [post(client, _variant(i)).json()["id"] for i in range(2)]
+    group = get_ncbi_client().share_group()
+    ncbi.hold.clear()
+    runner = threading.Thread(target=run_pending_once)
+    runner.start()
+    wait_for(lambda: all(read_status(i)["state"] == "running" for i in ids))
+    wait_for(lambda: group.members == 2)                         # two running: half the budget each
+    ncbi.hold.set()
+    runner.join(20)
+    assert all(read_status(i)["state"] == "done" for i in ids)
+    assert group.members == 0                                    # and they gave it back

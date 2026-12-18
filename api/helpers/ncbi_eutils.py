@@ -72,26 +72,28 @@ class _TokenBucket:
     Used for explicit rates (tests) and as the fallback when the shared state file cannot be used.
     """
 
-    def __init__(self, rate_per_sec: float) -> None:
+    def __init__(self, rate_per_sec: float, interval_fn=None) -> None:
         self._interval = 1.0 / rate_per_sec if rate_per_sec > 0 else 0.0
+        self._interval_fn = interval_fn         # read at every request: the spacing may change live
         self._lock = threading.Lock()
         self._next = 0.0
 
     @property
     def interval(self) -> float:
-        return self._interval
+        return self._interval_fn() if self._interval_fn else self._interval
 
     def acquire(self) -> None:
-        if self._interval <= 0:
+        interval = self.interval
+        if interval <= 0:
             return
         with self._lock:
             now = time.monotonic()
             if now < self._next:
                 delay = self._next - now
-                self._next += self._interval
+                self._next += interval
             else:
                 delay = 0.0
-                self._next = now + self._interval
+                self._next = now + interval
         if delay > 0:
             time.sleep(delay)
 
@@ -178,6 +180,58 @@ class SharedRateLimiter:
             except OSError:
                 pass
             self._fd = None
+
+
+class ShareGroup:
+    """The downloads running on the service's key split its request budget equally: with ``n``
+    running, each may use ``rate / n`` per second, and one alone gets it all. This is the share of
+    each; the shared file (:class:`SharedRateLimiter`) stays the ceiling of everything together.
+
+    shortcut: spacing already queued when ``n`` changes is not redone, so a job takes up to a few
+    seconds to speed up after another ends; fine for downloads that run for minutes."""
+
+    def __init__(self, rate_per_sec: float) -> None:
+        self._rate = max(0.0, float(rate_per_sec))
+        self._lock = threading.Lock()
+        self._n = 0
+
+    def join(self) -> None:
+        with self._lock:
+            self._n += 1
+
+    def leave(self) -> None:
+        with self._lock:
+            self._n = max(0, self._n - 1)
+
+    @property
+    def members(self) -> int:
+        with self._lock:
+            return self._n
+
+    def interval(self) -> float:
+        """Seconds between the requests of one member (0 = no limit)."""
+        with self._lock:
+            n = max(1, self._n)
+        return n / self._rate if self._rate > 0 else 0.0
+
+
+class _Capped:
+    """A download's own pace (its share) in front of the shared budget: both must allow a request."""
+
+    def __init__(self, cap: _TokenBucket, base) -> None:
+        self._cap, self._base = cap, base
+
+    @property
+    def interval(self) -> float:
+        return max(self._cap.interval, self._base.interval)
+
+    def acquire(self) -> None:
+        self._cap.acquire()
+        self._base.acquire()
+
+    def penalize(self, seconds: float) -> None:
+        self._cap.penalize(seconds)
+        self._base.penalize(seconds)
 
 
 def key_id(api_key: str) -> str:
@@ -306,6 +360,8 @@ class NcbiEutilsClient:
         # An explicit rate is a local limit (tests, scripts); the service uses the shared budget.
         self._state_file: Path | None = None
         self._owns_http = True
+        self._users_key = False
+        self._share: ShareGroup | None = None
         if rate_per_sec is None or state_file is not None:
             self._state_file = Path(state_file or default_state_file())
             self._bucket = SharedRateLimiter(rate, self._state_file)
@@ -336,7 +392,7 @@ class NcbiEutilsClient:
     @property
     def spends_users_key(self) -> bool:
         """Made by :meth:`with_key`."""
-        return not self._owns_http
+        return self._users_key
 
     @property
     def has_api_key(self) -> bool:
@@ -351,7 +407,7 @@ class NcbiEutilsClient:
         in-process pacer would make real users wait behind a flood of made-up keys)."""
         other = copy.copy(self)
         other._api_key = api_key
-        other._owns_http, other._closed = False, False
+        other._owns_http, other._closed, other._users_key = False, False, True
         if self._state_file is not None and not unchecked:
             other._state_file = self._state_file.with_name(
                 f"{self._state_file.name}-{key_id(api_key)}")
@@ -363,6 +419,23 @@ class NcbiEutilsClient:
             interval = self._bucket.interval
             other._bucket = _TokenBucket(1.0 / interval if interval > 0 else 0.0)
         return other
+
+    def with_share(self, group: ShareGroup) -> "NcbiEutilsClient":
+        """A client for one download on the service's key: it keeps to its share of ``group`` (the
+        budget split equally between the running downloads) and to the shared budget. Close it when
+        done; that leaves the shared budget open."""
+        other = copy.copy(self)
+        other._owns_http, other._closed = False, False
+        other._bucket = _Capped(_TokenBucket(0.0, group.interval), self._bucket)
+        return other
+
+    def share_group(self) -> ShareGroup:
+        """The one group that splits this client's whole budget between its running downloads."""
+        with _SHARE_LOCK:
+            if self._share is None:
+                interval = self._bucket.interval
+                self._share = ShareGroup(1.0 / interval if interval > 0 else 0.0)
+            return self._share
 
     def check_key(self) -> None:
         """One tiny request that NCBI answers only for a valid key; raises :class:`NcbiError`
@@ -585,6 +658,7 @@ class NcbiEutilsClient:
         ) from last_exc
 
 
+_SHARE_LOCK = threading.Lock()
 _CLIENT_LOCK = threading.Lock()
 _CLIENT: NcbiEutilsClient | None = None
 

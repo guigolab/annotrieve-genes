@@ -84,7 +84,7 @@ services:
       - ANNOTATIONS_DIR=/data/annotations
       # Host root the index was harvested with (gff_path = this + bgzip_path); remapped onto /data/annotations.
       - ANNOTATIONS_GFF_PATH_PREFIX=${ANNOTATIONS_DATA_PATH:-/data/annotrieve/files}
-      - NCBI_WORKERS=16         # fetch threads of one download
+      - NCBI_WORKERS=32         # fetch threads of one download
       # Requests per second of our NCBI key, shared by the running downloads (0 = 9). Set 27 only
       # once NCBI has raised the key to 30.
       - NCBI_RATE_PER_S=${NCBI_RATE_PER_S:-0}
