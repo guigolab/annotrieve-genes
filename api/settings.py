@@ -168,9 +168,6 @@ class Settings:
     # One runner for the whole container: it holds this lock and works the slots above.
     DOWNLOADS_LOCK_FILE: str = os.getenv("DOWNLOADS_LOCK_FILE", "")
     DOWNLOADS_POLL_S: float = _env_float("DOWNLOADS_POLL_S", 2.0)
-    # Proxies in front of the API that append to X-Forwarded-For (Traefik = 1): the client IP is the
-    # entry that many places from the right, so a client cannot choose it by sending the header.
-    TRUSTED_PROXY_HOPS: int = _env_int("TRUSTED_PROXY_HOPS", 1)
     # Public base of this API (scheme, host and path prefix) used in links, because the app sits
     # behind a path-rewriting proxy and cannot see its public URL.
     PUBLIC_BASE_URL: str = os.getenv("PUBLIC_BASE_URL", "")

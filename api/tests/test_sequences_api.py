@@ -703,7 +703,7 @@ def limits():
     import settings as settings_mod
     st = settings_mod.settings
     names = ("SEQUENCES_MAX_RESULTS", "SEQUENCES_IP_MAX_ACTIVE", "DOWNLOADS_PER_DAY",
-             "DOWNLOADS_MAX_QUEUED", "TRUSTED_PROXY_HOPS", "DOWNLOADS_FREE_MAX_GENES")
+             "DOWNLOADS_MAX_QUEUED", "DOWNLOADS_FREE_MAX_GENES")
     saved = {n: getattr(st, n) for n in names}
     st.DOWNLOADS_FREE_MAX_GENES = 0              # these tests count every download; see the free tests
     yield st
@@ -816,13 +816,15 @@ def test_downloads_waiting_or_running_per_ip_are_capped(seq_client, limits):
     assert ok.status_code == 202
 
 
-def test_the_client_ip_cannot_be_chosen_with_x_forwarded_for(seq_client, limits):
+def test_the_client_is_the_first_x_forwarded_for_entry_not_the_proxy_behind_it(seq_client, limits):
+    """As in Annotrieve: the visitor is the first entry; the proxies appended after it are not."""
     client, _ = seq_client
     limits.DOWNLOADS_PER_DAY = 1
-    h = {"X-Forwarded-For": "1.1.1.1, 192.0.2.50"}            # proxy appended 192.0.2.50
-    assert dl(client, _variant(0), headers=h).status_code == 200
-    spoof = {"X-Forwarded-For": "9.9.9.9, 192.0.2.50"}         # same real client, new fake prefix
-    assert client.post("/downloads", json=_variant(1), headers=spoof).status_code == 429
+    visitor_a = {"X-Forwarded-For": "1.1.1.1, 10.102.1.7"}    # front proxy appended last
+    visitor_b = {"X-Forwarded-For": "2.2.2.2, 10.102.1.7"}    # another visitor, same front proxy
+    assert dl(client, _variant(0), headers=visitor_a).status_code == 200
+    assert client.post("/downloads", json=_variant(1), headers=visitor_a).status_code == 429   # a's quota
+    assert dl(client, _variant(2), headers=visitor_b).status_code == 200                       # b has its own
 
 
 def test_a_full_queue_refuses_new_downloads(seq_client, limits):

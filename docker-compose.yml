@@ -81,7 +81,6 @@ services:
       - DOWNLOADS_PER_DAY=10
       - DOWNLOADS_MAX_QUEUED=50
       - DOWNLOADS_LOCK_FILE=/tmp/annotrieve-downloads.lock   # local on purpose: flock is unreliable on NFS
-      - TRUSTED_PROXY_HOPS=1
       - ANNOTATIONS_DIR=/data/annotations
       # Host root the index was harvested with (gff_path = this + bgzip_path); remapped onto /data/annotations.
       - ANNOTATIONS_GFF_PATH_PREFIX=${ANNOTATIONS_DATA_PATH:-/data/annotrieve/files}

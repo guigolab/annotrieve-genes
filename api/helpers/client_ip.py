@@ -9,17 +9,17 @@ from settings import settings
 
 
 def client_ip(request: Request) -> str:
-    """Address of the caller.
+    """Address of the visitor, taken as in Annotrieve (its nginx log and ``track_users`` use it too):
+    the first entry of ``X-Forwarded-For``, which the proxy in front of Traefik fills with the
+    visitor. With no header, the socket peer is used.
 
-    ``X-Forwarded-For`` is a list the proxies append to; a client may send its own leading entries,
-    so we take the one ``TRUSTED_PROXY_HOPS`` places from the right (the address the first trusted
-    proxy saw). With no header, or hops=0, the socket peer is used.
+    shortcut: a client can write its own first entry, so the quota and limits can be dodged by
+    forging it; Annotrieve accepts the same. Upgrade: take the entry before the last (the proxy that
+    Traefik appends) once the proxy chain is fixed.
     """
-    hops = int(settings.TRUSTED_PROXY_HOPS)
-    if hops > 0:
-        parts = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
-        if len(parts) >= hops:
-            return parts[-hops]
+    first = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if first:
+        return first
     return request.client.host if request.client else "unknown"
 
 
