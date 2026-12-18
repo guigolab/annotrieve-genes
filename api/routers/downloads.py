@@ -440,12 +440,13 @@ def create_download(body: DownloadBody, request: Request,
             if status and status["state"] in ("queued", "running"):
                 return _reply(request, rid, status, 202)
             try:
-                admit(owner, size, lane)
+                quota_at = admit(owner, size, lane)
             except Refused as exc:
                 raise _refused(exc) from exc
             stored = enqueue(rid, body.model_dump(exclude_none=True) | {"action": req.action.value},
                              owner=owner, total=counted.n_genes, data_version=src.data_version,
-                             api_key=key, api_key_id=key_id(key) if key else None)
+                             api_key=key, api_key_id=key_id(key) if key else None,
+                             quota_at=quota_at)
         return _reply(request, rid, stored, 202)
     finally:
         src.close()

@@ -50,6 +50,7 @@ from services.seq_results import (
     next_queued,
     record_usage,
     purge_expired,
+    refund_quota,
     read_status,
     remove,
     result_dir,
@@ -114,6 +115,12 @@ def _record_failure(rid: str, error: dict) -> None:
         _drop_files(d)
         write_status(rid, state="failed", error=error)
     _drop_files(d)
+    # Our fault (5xx), not the client's request and not a download that ran out of time: no daily place used.
+    if int(error.get("status") or 0) >= 500 and error.get("code") != "sequences_timeout":
+        try:
+            refund_quota(rid)
+        except Exception:                                           # noqa: BLE001
+            logger.exception("download %s: cannot give back its daily place", rid)
 
 
 def claim(rid: str) -> dict | None:

@@ -624,6 +624,52 @@ def test_a_crashing_export_ends_failed_and_can_be_asked_again(seq_client, monkey
     assert again.status_code == 200 and again.headers["X-Sequence-Count"] == "5"
 
 
+def test_a_download_failed_on_our_side_gives_its_daily_place_back_but_a_bad_request_does_not(
+        seq_client, limits, monkeypatch):
+    from services import seq_runner
+    from services.seq_resolve import SeqError
+    client, _ = seq_client
+    limits.DOWNLOADS_PER_DAY = 5
+
+    def used():
+        return client.get("/downloads/quota").json()["used"]
+
+    def fails(exc):
+        def boom(*a, **k):
+            raise exc
+        monkeypatch.setattr(seq_runner, "run_export", boom)
+
+    fails(RuntimeError("unexpected"))                                   # our bug: refunded
+    assert dl(client, _variant(0)).status_code == 500 and used() == 0
+    fails(SeqError("ncbi_unavailable", "NCBI refused our key", status=503))
+    assert dl(client, _variant(1)).status_code == 503 and used() == 0
+    fails(SeqError("sequences_timeout", "too slow", status=504))        # the request's size: kept
+    assert dl(client, _variant(2)).status_code == 504 and used() == 1
+    fails(SeqError("id_not_found", "no such gene", status=404))         # the client's request: kept
+    assert dl(client, _variant(3)).status_code == 404 and used() == 2
+    monkeypatch.undo()
+    assert dl(client, _variant(4)).status_code == 200 and used() == 3   # success: kept
+
+
+def test_the_refund_takes_back_only_its_own_time_and_only_once(seq_client, limits):
+    import json
+    from helpers.client_ip import owner_key
+    from services.seq_results import _quota_file, enqueue, read_status, refund_quota, result_dir
+    client, _ = seq_client
+    limits.DOWNLOADS_PER_DAY = 5
+    owner = owner_key("testclient")
+    now = time.time()
+    _quota_file(owner).write_text(json.dumps([now - 100, now - 50, now - 10]))
+    rid = "a" * 20
+    enqueue(rid, {"action": "cds"}, owner=owner, total=1, data_version="v", quota_at=now - 50)
+    refund_quota(rid)
+    refund_quota(rid)                                                   # a second call does nothing
+    assert json.loads(_quota_file(owner).read_text()) == [now - 100, now - 10]
+    assert read_status(rid)["quota_at"] is None
+    import shutil
+    shutil.rmtree(result_dir(rid), ignore_errors=True)
+
+
 def test_a_file_removed_while_listed_is_404_not_500(seq_client):
     import shutil
     client, _ = seq_client

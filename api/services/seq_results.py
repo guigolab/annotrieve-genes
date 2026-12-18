@@ -150,10 +150,26 @@ def quota_status(owner: str) -> dict:
             "resets_at": (times[0] + DAY_S) if times and limit > 0 and len(times) >= limit else None}
 
 
-def _quota_take(owner: str) -> None:
+def _quota_take(owner: str) -> float:
     now = time.time()
     times = _quota_times(owner, now) + [now]
     _write_atomic(_quota_file(owner), json.dumps(times))
+    return now
+
+
+def refund_quota(result_id: str) -> None:
+    """Give back the daily place a download took, when it failed for a reason on our side. Once:
+    the time it took is forgotten in the status."""
+    st = read_status(result_id, _raw=True) or {}
+    owner, at = st.get("owner"), st.get("quota_at")
+    if not (owner and at):
+        return
+    with admission_lock():
+        times = _quota_times(owner, time.time())
+        if at in times:
+            times.remove(at)
+            _write_atomic(_quota_file(owner), json.dumps(times))
+    write_status(result_id, quota_at=None)
 
 
 # --- clean-up, capacity and admission ----------------------------------------------------------------
@@ -306,13 +322,14 @@ def check_active(owner: str, lane: str, ents=None) -> None:
                       "one to finish", retry_after=30, active=active, limit=limit, lane=lane)
 
 
-def admit(owner: str, size: int = 0, lane: str = SERVER) -> None:
+def admit(owner: str, size: int = 0, lane: str = SERVER) -> float | None:
     """Check the client's limits and the capacity before a new download; raises :class:`Refused`.
 
     A download that is admitted uses one place of the client's daily quota, unless it runs on the
     client's own NCBI key or is small (``size`` genes or sequences, at most
     ``DOWNLOADS_FREE_MAX_GENES``). Call it under :func:`admission_lock`, together with
-    :func:`enqueue`, so the counts it reads stay true.
+    :func:`enqueue`, so the counts it reads stay true. Returns the time that was taken from the
+    quota (give it to :func:`enqueue`), or None when the download is free.
     """
     purge_expired()
     ents = entries()
@@ -338,12 +355,12 @@ def admit(owner: str, size: int = 0, lane: str = SERVER) -> None:
         raise Refused(503, "downloads_capacity",
                       f"{cap} downloads are stored; retry once some have been fetched or expired",
                       retry_after=300, max_results=cap)
-    if not free:
-        _quota_take(owner)
+    return None if free else _quota_take(owner)
 
 
 def enqueue(result_id: str, body: dict, *, owner: str, total: int, data_version: str,
-            api_key: str | None = None, api_key_id: str | None = None) -> dict:
+            api_key: str | None = None, api_key_id: str | None = None,
+            quota_at: float | None = None) -> dict:
     """Store the request and put the download at the end of the queue; with ``api_key`` in the
     queue of the users' own keys (the key goes to RAM only, see ``seq_keys``)."""
     d = result_dir(result_id)
@@ -357,7 +374,7 @@ def enqueue(result_id: str, body: dict, *, owner: str, total: int, data_version:
                         owner=owner, done=0, total=total, data_version=data_version, error=None,
                         downloaded_at=None, attempts=0,
                         lane=USER_KEY if api_key else SERVER,
-                        key_id=api_key_id if api_key else None)
+                        key_id=api_key_id if api_key else None, quota_at=quota_at)
 
 
 def move_to_own_key(result_id: str, api_key: str, api_key_id: str) -> dict:
