@@ -78,7 +78,7 @@ services:
       - NCBI_RATE_STATE_FILE=/tmp/annotrieve-ncbi-rate   # local on purpose: flock is unreliable on NFS
       - SEQUENCES_MAX_RESULTS=100
       - SEQUENCES_IP_MAX_ACTIVE=2
-      - DOWNLOADS_PER_DAY=10
+      - DOWNLOADS_PER_DAY=${DOWNLOADS_PER_DAY:-10}   # downloads per address per 24 h; 0 = no daily limit
       - DOWNLOADS_MAX_QUEUED=50
       - DOWNLOADS_LOCK_FILE=/tmp/annotrieve-downloads.lock   # local on purpose: flock is unreliable on NFS
       - ANNOTATIONS_DIR=/data/annotations
