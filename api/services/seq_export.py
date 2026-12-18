@@ -379,7 +379,7 @@ def report_header(req: SeqRequest, *, download_id: str, data_version: str | None
     rule = norm["transcript"]
     when = (finished or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     lines = [
-        "annotrieve-xrefs download report",
+        "annotrieve-genes download report",
         f"generated: {when}",
         f"download_id: {download_id}",
         f"data_version: {data_version or '-'}",

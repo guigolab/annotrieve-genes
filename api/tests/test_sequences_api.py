@@ -1493,7 +1493,7 @@ def test_the_report_starts_with_what_was_asked_and_what_came_out(seq_client):
     r = dl(client, {**TP53, "transcript": "longest", "buffer_bp": 0})
     raw = report_raw(client, r)
     head = [ln for ln in raw.splitlines() if ln.startswith("#")]
-    assert raw.startswith("# annotrieve-xrefs download report\n")
+    assert raw.startswith("# annotrieve-genes download report\n")
     assert head and raw.splitlines()[len(head)].startswith("locus_ref\t")   # then the column row
     kv = dict(ln[2:].split(": ", 1) for ln in head[1:])
     assert kv["download_id"] == r.id and kv["data_version"] == r.headers["X-Data-Version"]
