@@ -299,7 +299,7 @@ def _own_key(raw: str | None) -> str | None:
 
 def _check_with_ncbi(key: str) -> None:
     """Ask NCBI whether the key works, so that a made-up key cannot skip the daily quota."""
-    client = get_ncbi_client().with_key(key)
+    client = get_ncbi_client().with_key(key, unchecked=True)    # no state file for a key NCBI has not accepted
     try:
         client.check_key()
     except NcbiError as exc:

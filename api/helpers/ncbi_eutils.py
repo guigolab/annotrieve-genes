@@ -342,17 +342,22 @@ class NcbiEutilsClient:
     def has_api_key(self) -> bool:
         return self._api_key is not None
 
-    def with_key(self, api_key: str) -> "NcbiEutilsClient":
+    def with_key(self, api_key: str, *, unchecked: bool = False) -> "NcbiEutilsClient":
         """A client that spends a user's own key: its own request budget (shared by every process,
-        one per key), the same connections and sequence cache. Close it when done."""
+        one per key), the same connections and sequence cache. Close it when done.
+
+        ``unchecked``: NCBI has not accepted the key yet, so its budget stays in this process (no
+        state file per made-up key); only the key check uses it."""
         other = copy.copy(self)
         other._api_key = api_key
         other._owns_http, other._closed = False, False
-        if self._state_file is not None:
+        if self._state_file is not None and not unchecked:
             other._state_file = self._state_file.with_name(
                 f"{self._state_file.name}-{key_id(api_key)}")
             other._bucket = SharedRateLimiter(float(settings.NCBI_USER_KEY_RATE_PER_S),
                                               other._state_file)
+        elif self._state_file is not None:
+            other._bucket = _TokenBucket(float(settings.NCBI_USER_KEY_RATE_PER_S))
         else:                                       # a local limit (tests, scripts): the same rate
             interval = self._bucket.interval
             other._bucket = _TokenBucket(1.0 / interval if interval > 0 else 0.0)

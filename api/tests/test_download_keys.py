@@ -102,6 +102,22 @@ def test_a_key_that_ncbi_would_not_take_is_refused_without_being_repeated(keyed,
     assert key not in r.text and seq_keys.stored_ids() == []
 
 
+def test_a_made_up_key_leaves_no_rate_state_file_and_a_good_one_only_when_its_download_runs(
+        keyed, tmp_path):
+    client, ncbi, _ = keyed
+    state = tmp_path / "rate" / ".ncbi-rate"
+    reset_ncbi_client(NcbiEutilsClient(rate_per_sec=1000, cache_mb=0, state_file=state,
+                                       transport=httpx.MockTransport(ncbi)))
+    stop_runner()
+    assert post(client, TP53, BAD).status_code == 422
+    assert list(state.parent.glob(".ncbi-rate-*")) == []     # NCBI said no: nothing was created
+    rid = post(client, TP53, KEY_A).json()["id"]               # accepted, waiting
+    assert list(state.parent.glob(".ncbi-rate-*")) == []
+    assert run_pending_once() == 1
+    assert client.get(f"/downloads/{rid}").json()["state"] == "done"
+    assert [p.name for p in state.parent.glob(".ncbi-rate-*")] == [f".ncbi-rate-{key_id(KEY_A)}"]
+
+
 def test_a_rejected_key_never_appears_in_an_error(keyed):
     client, ncbi, _ = keyed
     stop_runner()
