@@ -14,7 +14,7 @@ import settings as settings_mod
 from helpers.ncbi_eutils import NcbiError, NcbiEutilsClient, key_id, reset_ncbi_client
 from helpers.windows import GenomicWindow
 from services import seq_keys
-from services.seq_results import USER_KEY, admission_lock, read_status, results_root
+from services.seq_results import USER_KEY, admission_lock, read_status, results_root, write_status
 from services.seq_runner import run_pending_once, stop_runner
 from services.seq_slots import pool
 from tests.test_sequences_api import TP53, _variant, dl, limits, seq_client  # noqa: F401
@@ -388,3 +388,13 @@ def test_quota_rate_is_the_share_a_download_asked_for_now_would_get(monkeypatch)
     assert rate(running(2, "user_key")) == 27.0                    # own-key downloads use their own budget
     assert rate([(None, {"state": "queued"})]) == 27.0             # queued ones do not share yet
     assert dl._rate(type("Off", (), {"rate_interval": 0.0})(), 3) is None
+
+
+def test_quota_route_reports_the_share_of_the_running_downloads(keyed):
+    client, _ncbi, limits = keyed
+    stop_runner()
+    limits.SEQUENCES_IP_MAX_ACTIVE = 0
+    rid = post(client, _variant(0)).json()["id"]
+    assert client.get("/downloads/quota").json()["requests_per_s"] == 1000.0     # queued: shares nothing yet
+    write_status(rid, state="running")
+    assert client.get("/downloads/quota").json()["requests_per_s"] == 500.0      # one running: half
