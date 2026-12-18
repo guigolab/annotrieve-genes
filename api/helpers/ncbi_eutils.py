@@ -346,8 +346,9 @@ class NcbiEutilsClient:
         """A client that spends a user's own key: its own request budget (shared by every process,
         one per key), the same connections and sequence cache. Close it when done.
 
-        ``unchecked``: NCBI has not accepted the key yet, so its budget stays in this process (no
-        state file per made-up key); only the key check uses it."""
+        ``unchecked``: NCBI has not accepted the key yet, so no state file is made for it and its
+        one check is not paced (nginx and Traefik already limit requests per client IP; a shared
+        in-process pacer would make real users wait behind a flood of made-up keys)."""
         other = copy.copy(self)
         other._api_key = api_key
         other._owns_http, other._closed = False, False
@@ -357,7 +358,7 @@ class NcbiEutilsClient:
             other._bucket = SharedRateLimiter(float(settings.NCBI_USER_KEY_RATE_PER_S),
                                               other._state_file)
         elif self._state_file is not None:
-            other._bucket = _TokenBucket(float(settings.NCBI_USER_KEY_RATE_PER_S))
+            other._bucket = _TokenBucket(0.0)
         else:                                       # a local limit (tests, scripts): the same rate
             interval = self._bucket.interval
             other._bucket = _TokenBucket(1.0 / interval if interval > 0 else 0.0)

@@ -202,11 +202,18 @@ def purge_expired() -> int:
         if old:
             shutil.rmtree(d, ignore_errors=True)
             removed += 1
-    _drop_old_ledgers(now)
+    global _ledgers_checked
+    if now - _ledgers_checked > LEDGER_PURGE_EVERY_S:      # one stat per client IP: not on every admission
+        _ledgers_checked = now
+        _drop_old_ledgers(now)
     _drop_unused_keys()
     if removed:
         forget_snapshot()
     return removed
+
+
+LEDGER_PURGE_EVERY_S = 3600.0
+_ledgers_checked = 0.0
 
 
 def _drop_old_ledgers(now: float) -> None:

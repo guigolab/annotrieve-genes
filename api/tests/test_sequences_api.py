@@ -774,9 +774,11 @@ def test_the_quota_window_is_rolling_24_hours(seq_client, limits):
     assert client.post("/downloads", json=_variant(1)).status_code == 429
 
 
-def test_old_quota_and_runner_time_files_are_deleted_but_live_ones_stay(seq_client, limits):
+def test_old_quota_and_runner_time_files_are_deleted_but_live_ones_stay(seq_client, limits,
+                                                                        monkeypatch):
     import json
     import os
+    from services import seq_results
     from services.seq_results import purge_expired, results_root
     client, _ = seq_client
     now = time.time()
@@ -793,6 +795,10 @@ def test_old_quota_and_runner_time_files_are_deleted_but_live_ones_stay(seq_clie
         f.write_text(json.dumps(content))
     for f in (q / "old.json", q / "odd.json", u / "old.json"):
         os.utime(f, (old, old))
+    monkeypatch.setattr(seq_results, "_ledgers_checked", time.time())     # swept a minute ago
+    purge_expired()
+    assert (q / "old.json").exists() and (u / "old.json").exists()
+    monkeypatch.setattr(seq_results, "_ledgers_checked", 0.0)
     purge_expired()
     assert sorted(f.name for f in q.iterdir()) == ["odd.json", "recent.json"]
     assert sorted(f.name for f in u.iterdir()) == ["recent.json"]
