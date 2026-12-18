@@ -232,17 +232,30 @@ def _aliases_candidates(files: AnnotationFiles) -> list[Path]:
     return _candidates(files, CHR_ALIASES_FILENAME)
 
 
-@lru_cache(maxsize=256)
-def _load_chromosomes(path_str: str) -> tuple[dict, ...]:
+# Files cached per worker. A file is held as one dict (every name of every row), so a few files
+# bound the memory; before, 256 whole files were kept.
+_CACHED_FILES = 16
+
+
+@lru_cache(maxsize=_CACHED_FILES)
+def _load_chromosomes(path_str: str) -> dict[str, tuple[int, str, str]]:
+    """identifier → (row number, refseq accession, genbank accession), the first row winning."""
     path = Path(path_str)
     with open(path, encoding="utf-8") as fh:
         data = json.load(fh)
+    index: dict[str, tuple[int, str, str]] = {}
     if not isinstance(data, list):
-        return ()
-    return tuple(row for row in data if isinstance(row, dict))
+        return index
+    for n, row in enumerate(data):
+        if isinstance(row, dict):
+            hit = (n, str(row.get("refseq_accession") or "").strip(),
+                   str(row.get("genbank_accession") or "").strip())
+            for ident in _chromosome_identifiers(row):
+                index.setdefault(ident, hit)
+    return index
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=_CACHED_FILES)
 def _load_aliases_index(path_str: str) -> dict[str, str]:
     """alias → refName (first column of chr_aliases.tsv)."""
     index: dict[str, str] = {}
@@ -290,15 +303,19 @@ def _prefer_refseq(source_database: str) -> bool:
     return db in {"refseq", "ncbi"}
 
 
-def _pick_accession(row: dict, *, prefer_refseq: bool) -> str | None:
-    """Return preferred non-empty genbank/refseq field (no format filter)."""
-    rs = str(row.get("refseq_accession") or "").strip()
-    gb = str(row.get("genbank_accession") or "").strip()
-    order = (rs, gb) if prefer_refseq else (gb, rs)
-    for cand in order:
-        if cand:
-            return cand
-    return None
+def _chromosome_accession(index: dict[str, tuple[int, str, str]], names: tuple[str, ...], *,
+                          prefer_refseq: bool) -> str | None:
+    """Preferred accession of the first row (in file order) that has one of ``names``; None when no
+    row does. Raises ``_MappedWithoutAccession`` (for the last name, the seqid) when that row has no
+    accession."""
+    hits = [index[n] for n in names if n in index]
+    if not hits:
+        return None
+    _n, rs, gb = min(hits)
+    acc = (rs or gb) if prefer_refseq else (gb or rs)
+    if acc:
+        return acc
+    raise _MappedWithoutAccession(names[-1])
 
 
 @lru_cache(maxsize=4096)
@@ -332,15 +349,12 @@ def _resolve_seqid_accession_cached(
         if not cand.is_file():
             continue
         try:
-            rows = _load_chromosomes(str(cand.resolve()))
+            index = _load_chromosomes(str(cand.resolve()))
         except (OSError, json.JSONDecodeError, ValueError):
             continue
-        for row in rows:
-            if seqid in _chromosome_identifiers(row):
-                acc = _pick_accession(row, prefer_refseq=prefer_refseq)
-                if acc:
-                    return acc
-                raise _MappedWithoutAccession(seqid)
+        acc = _chromosome_accession(index, (seqid,), prefer_refseq=prefer_refseq)
+        if acc:
+            return acc
 
     # Match via chr_aliases.tsv → refName → chromosomes.json
     ref_name: str | None = None
@@ -359,16 +373,12 @@ def _resolve_seqid_accession_cached(
             if not cand.is_file():
                 continue
             try:
-                rows = _load_chromosomes(str(cand.resolve()))
+                index = _load_chromosomes(str(cand.resolve()))
             except (OSError, json.JSONDecodeError, ValueError):
                 continue
-            for row in rows:
-                identifiers = _chromosome_identifiers(row)
-                if ref_name in identifiers or seqid in identifiers:
-                    acc = _pick_accession(row, prefer_refseq=prefer_refseq)
-                    if acc:
-                        return acc
-                    raise _MappedWithoutAccession(seqid)
+            acc = _chromosome_accession(index, (ref_name, seqid), prefer_refseq=prefer_refseq)
+            if acc:
+                return acc
         return ref_name
 
     # No chromosomes/aliases hit — pass the GFF seqid through to NCBI.

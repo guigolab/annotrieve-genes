@@ -316,3 +316,55 @@ def test_seqid_via_alias_refname_passthrough(
         source_database="Ensembl",
     )
     assert resolve_seqid_accession(files, "chr1") == "CM085869.1"
+
+
+def _assembly(tmp_path: Path, name: str, rows: list[dict], aliases: str | None = None):
+    import settings as settings_mod
+
+    root = tmp_path / "annotations"
+    ass = root / "9606" / name
+    gff = _write_gff_pair(ass / "x.gff.gz")
+    (ass / "chromosomes.json").write_text(json.dumps(rows), encoding="utf-8")
+    if aliases is not None:
+        (ass / "chr_aliases.tsv").write_text(aliases, encoding="utf-8")
+    settings_mod.settings.ANNOTATIONS_DIR = str(root)
+    return resolve_annotation_files(taxid=9606, assembly_accession=name, gff_path=str(gff),
+                                    source_database="Ensembl")
+
+
+def test_the_first_row_with_a_name_wins_also_through_an_alias(tmp_path: Path):
+    files = _assembly(tmp_path, "GCA_9", [
+        {"chr_name": "A", "genbank_accession": "", "refseq_accession": ""},      # first: no accession
+        {"chr_name": "A", "genbank_accession": "CM2.1"},
+        {"chr_name": "B", "genbank_accession": "CM3.1"},
+        {"chr_name": "C", "genbank_accession": "CM4.1"},
+    ], aliases="B\tx\nC\ty\n")
+    with pytest.raises(AnnotationFilesError):                  # the first "A" row decides
+        resolve_seqid_accession(files, "A")
+    assert resolve_seqid_accession(files, "x") == "CM3.1"      # alias -> refName "B"
+
+
+def test_a_contig_lookup_does_not_scan_the_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from helpers import annotation_files as af
+
+    n = 2000
+    files = _assembly(tmp_path, "GCA_8", [
+        {"chr_name": f"c{i}", "genbank_accession": f"CM{i}.1"} for i in range(n)])
+    calls = []
+    real = af._chromosome_identifiers
+    monkeypatch.setattr(af, "_chromosome_identifiers", lambda row: calls.append(1) or real(row))
+    for i in range(0, n, 7):                                   # many new contig names
+        assert resolve_seqid_accession(files, f"c{i}") == f"CM{i}.1"
+    assert len(calls) == n                                     # each row read once, when loaded
+
+
+def test_only_a_few_chromosome_files_stay_cached(tmp_path: Path):
+    from helpers import annotation_files as af
+
+    paths = []
+    for i in range(af._CACHED_FILES + 5):
+        p = tmp_path / f"c{i}.json"
+        p.write_text(json.dumps([{"chr_name": "1", "genbank_accession": f"CM{i}.1"}]))
+        af._load_chromosomes(str(p))
+        paths.append(p)
+    assert af._load_chromosomes.cache_info().currsize == af._CACHED_FILES
