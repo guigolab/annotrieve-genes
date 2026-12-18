@@ -44,31 +44,6 @@ def test_answer_order_and_unicode(presence_client):  # noqa: F811
     assert ", " not in raw.split('"rows"')[1]  # compact separators
 
 
-def test_count_loci_uses_totals_and_falls_back_for_older_indexes():
-    import sqlite3
-    from services.presence_hits import _count_loci
-
-    def make(with_sym_column: bool):
-        c = sqlite3.connect(":memory:")
-        c.execute("CREATE TABLE locus (name_id, ord, local_id, via)")
-        c.executemany("INSERT INTO locus VALUES (7,?,?,?)", [(1, 1, 0), (2, 1, 0), (2, 2, 1)])
-        if with_sym_column:
-            c.execute("CREATE TABLE name_loci (name_id, n_loci, n_sym_loci)")
-            c.execute("INSERT INTO name_loci VALUES (7, 3, 2)")
-        else:
-            c.execute("CREATE TABLE name_loci (name_id, n_loci)")
-            c.execute("INSERT INTO name_loci VALUES (7, 3)")
-        return c
-
-    for new in (True, False):
-        c = make(new)
-        assert _count_loci(c, 7, "suggest", None) == 2
-        assert _count_loci(c, 7, "include", None) == 3
-        if new:   # prove the totals are what is read: tamper with the rows
-            c.execute("DELETE FROM locus")
-            assert _count_loci(c, 7, "suggest", None) == 2
-
-
 def test_long_term_lists_are_not_memoized() -> None:
     from services import presence_hits as ph
     ph._LISTS.clear()

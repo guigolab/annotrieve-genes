@@ -284,18 +284,16 @@ def test_loci_prefix_errors_and_case_sensitive(loci_client) -> None:
                                        "alias": "off"}).json()["rows"] == []
 
 
-def test_names_n_loci_and_sources_filter(loci_client) -> None:
+def test_names_sources_filter_and_no_n_loci(loci_client) -> None:
     client, _ = loci_client
     body = client.get("/names", params={"prefix": "tp5"}).json()
     row = body["results"][0]
-    assert row["name"] == "tp53" and row["n_loci"] == 5            # symbol gene rows only
-    inc = client.get("/names", params={"prefix": "tp5", "alias": "include"}).json()["results"][0]
-    assert inc["n_loci"] == 7
+    assert row["name"] == "tp53" and "n_loci" not in row           # /names no longer opens loci.sqlite
     r = client.get("/names", params={"prefix": "tp5", "sources": "Nope"})
     assert r.status_code == 422 and r.json()["detail"]["code"] == "invalid_source"
     scoped = client.get("/names", params={"prefix": "tp5", "sources": "RefSeq,Ensembl,GenBank"}
                         ).json()["results"][0]
-    assert scoped["n_loci"] == 5 and scoped["n_annotations"] == row["n_annotations"]
+    assert scoped["n_annotations"] == row["n_annotations"]
 
 
 def test_a_bad_cursor_is_a_422_with_a_code(loci_client) -> None:

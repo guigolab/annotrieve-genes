@@ -398,9 +398,6 @@ class NcbiEutilsClient:
                 self._client.close()
             self._closed = True
 
-    def clear_cache(self) -> None:
-        self._cache.clear()
-
     def fetch_window(
         self,
         window: GenomicWindow,

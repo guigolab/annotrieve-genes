@@ -54,7 +54,7 @@ Inside one annotation, browse any harvested namespace (Tier A and chip namespace
 
 ## API reference
 
-Paths bow are relative to the base URL.
+Paths below are relative to the base URL.
 
 ### `GET /names`
 
@@ -68,7 +68,7 @@ Paths bow are relative to the base URL.
 | `exclude_taxids` | Optional; drop annotations whose lineage includes any listed taxid. Cap **50**.                                         |
 
 
-`sources` (Ensembl, GenBank, RefSeq; comma-separated) counts only those annotations. With the loci index published each result also has `n_loci` (gene rows in the same scope; symbol rows only unless `alias=include`), so a client can warn before a large `/loci` export; without it the field is absent. More than **500** distinct names → `422 prefix_too_broad`. No pagination (bounded by that expand cap). Results ordered by `n_annotations` desc, then `name`. Categories (first-match-wins): `pseudogene`, `numbered`, `homeolog`, `predicted`, `exact`, `other`.
+`sources` (Ensembl, GenBank, RefSeq; comma-separated) counts only those annotations. To size a large `/loci` export before running it, use `dry_run` on `/loci` (`n_loci_upper_bound`). More than **500** distinct names → `422 prefix_too_broad`. No pagination (bounded by that expand cap). Results ordered by `n_annotations` desc, then `name`. Categories (first-match-wins): `pseudogene`, `numbered`, `homeolog`, `predicted`, `exact`, `other`.
 
 ```http
 GET /names?prefix=seleno&include_taxids=7742
@@ -88,7 +88,7 @@ GET /names?prefix=seleno&include_taxids=7742
 
 ### `GET` / `POST /hits`
 
-**Gene-name presence search** (primary API). Names are matched against **symbol ∪ alias** (casefolded). A term ending in `*` (`seleno*`, same rule on `/hits`, `/loci` and the `query` of `/sequences`) is a **prefix term**: the server expands it against the name dictionary (at least 3 characters; at most 500 names per term and 500 per request in total, else `422 prefix_too_broad`; alias-only names are included only with `alias=include`) and echoes the expansion in `terms` (`kind`, `names`, `n_names`). A term matches if any of its names does, and `min_matched` counts terms. POST accepts `terms`: strings or objects `{q, exclude, categories, split}` (options for prefix terms only; `split` turns each expanded name into its own term; `categories` as in `GET /names`). `*` elsewhere → `422 invalid_prefix`.
+**Gene-name presence search** (primary API). Names are matched against **symbol ∪ alias** (casefolded). A term ending in `*` (`seleno*`, same rule on `/hits`, `/loci` and the `query` of `POST /downloads`) is a **prefix term**: the server expands it against the name dictionary (at least 3 characters; at most 500 names per term and 500 per request in total, else `422 prefix_too_broad`; alias-only names are included only with `alias=include`) and echoes the expansion in `terms` (`kind`, `names`, `n_names`). A term matches if any of its names does, and `min_matched` counts terms. POST accepts `terms`: strings or objects `{q, exclude, categories, split}` (options for prefix terms only; `split` turns each expanded name into its own term; `categories` as in `GET /names`). `*` elsewhere → `422 invalid_prefix`.
 
 
 | Parameter        | Notes                                                                                                                   |

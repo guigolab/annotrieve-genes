@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -422,25 +421,6 @@ def render_hits_json(
     return f'{prefix},"{key}":[{",".join(parts)}]}}'.encode("utf-8")
 
 
-def _count_loci(loci, name_id: int, mode: str, ords: set[int] | None) -> int:
-    """Gene rows of one name, optionally restricted to a set of annotation ords (streamed)."""
-    sym_only = mode != "include"
-    if ords is None:
-        try:  # totals written by the build: no scan of the gene rows
-            n_all, n_sym = loci.execute(
-                "SELECT n_loci, n_sym_loci FROM name_loci WHERE name_id=?", (name_id,)).fetchone()
-            return int(n_sym if sym_only else n_all)
-        except (sqlite3.OperationalError, TypeError):  # index built before n_sym_loci existed
-            pass
-        sql = "SELECT COUNT(*) FROM locus WHERE name_id=?" + (" AND via=0" if sym_only else "")
-        return int(loci.execute(sql, (name_id,)).fetchone()[0])
-    n = 0
-    for row in loci.execute("SELECT ord, via FROM locus WHERE name_id=?", (name_id,)):
-        if row[0] in ords and not (sym_only and row[1] == 1):
-            n += 1
-    return n
-
-
 def list_names_by_prefix_presence(
     reader,
     prefix: str,
@@ -449,11 +429,8 @@ def list_names_by_prefix_presence(
     exclude_taxids=None,
     alias: str | None = "suggest",
     sources=None,
-    loci=None,
 ) -> dict:
-    """Prefix discovery. ``sources`` limits the counted annotations (Ensembl/GenBank/RefSeq);
-    ``loci`` (a loci.sqlite connection) adds ``n_loci`` per name: gene rows in the same scope, symbol
-    rows only unless alias=include (None when the loci index is not available)."""
+    """Prefix discovery. ``sources`` limits the counted annotations (Ensembl/GenBank/RefSeq)."""
     mode = parse_alias_mode(alias)
     source_codes = parse_sources(sources)
     stem = parse_prefix_query(prefix)
@@ -491,10 +468,6 @@ def list_names_by_prefix_presence(
         for r in found:
             counts[r["name"]] = (int(r["n_sym"]), int(r["n_alias_only"]))
 
-    ids = {r["name"]: int(r["name_id"]) for r in found}
-    scoped_ords = None
-    if loci is not None and (include or exclude or source_codes):
-        scoped_ords = set(iter_bits(scope))
     results = []
     for name, (n_sym, n_extra) in counts.items():
         n_ann = n_sym + n_extra if mode == "include" else n_sym
@@ -503,8 +476,6 @@ def list_names_by_prefix_presence(
             continue
         row = {"name": name, "category": classify_name(name),
                "n_annotations": n_ann, "n_alias_extra": extra}
-        if loci is not None:
-            row["n_loci"] = _count_loci(loci, ids[name], mode, scoped_ords)
         results.append(row)
     results.sort(key=lambda r: (-r["n_annotations"], -r["n_alias_extra"], r["name"]))
     return {
