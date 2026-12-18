@@ -22,21 +22,6 @@ class BusyError(Exception):
     """Raised when a concurrency gate is saturated."""
 
 
-@contextmanager
-def hits_slot(*, blocking: bool = False) -> Iterator[None]:
-    """
-    Acquire a hits in-flight slot.
-
-    Non-blocking by default: raises ``BusyError`` if all slots are taken.
-    """
-    if not _HITS_SEMAPHORE.acquire(blocking=blocking):
-        raise BusyError("too many concurrent hits requests")
-    try:
-        yield
-    finally:
-        _HITS_SEMAPHORE.release()
-
-
 def acquire_hits_slot() -> None:
     """Take a /hits slot (non-blocking) for a streamed answer; release with ``release_hits_slot``."""
     if not _HITS_SEMAPHORE.acquire(blocking=False):

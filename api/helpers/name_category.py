@@ -17,15 +17,6 @@ NAME_CATEGORIES = (
     "other",
 )
 
-CATEGORY_LABELS: dict[str, str] = {
-    "pseudogene": "Pseudogene",
-    "numbered": "Numbered",
-    "homeolog": "Homeolog",
-    "predicted": "Predicted",
-    "exact": "Exact",
-    "other": "Other",
-}
-
 
 def classify_name(name: str) -> str:
     """Return a category id for ``name`` (case-insensitive)."""

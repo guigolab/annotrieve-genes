@@ -167,74 +167,6 @@ def run_gffread(
         )
 
 
-def count_fasta_records(path: Path) -> int:
-    count = 0
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if line.startswith(">"):
-                count += 1
-    return count
-
-
-def split_fasta_to_record_files(
-    in_path: Path,
-    out_dir: Path,
-    *,
-    header_for_id: dict[str, str],
-) -> dict[str, Path]:
-    """
-    Stream ``in_path``, rewrite headers, and write one file per record.
-
-    Returns ``{transcript_id: path}``. Peak memory is one record's sequence
-    buffer only (deflines are rewritten immediately).
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    result: dict[str, Path] = {}
-    current_id: str | None = None
-    current_fh = None
-    try:
-        with open(in_path, encoding="utf-8", errors="replace") as src:
-            for line in src:
-                if line.startswith(">"):
-                    if current_fh is not None:
-                        current_fh.close()
-                        current_fh = None
-                    token = (
-                        line[1:].strip().split()[0] if line[1:].strip() else ""
-                    )
-                    tid = token.split("|")[0]
-                    header = header_for_id.get(tid)
-                    if header is None and token != tid:
-                        header = header_for_id.get(token)
-                        if header is not None:
-                            tid = token
-                    if header is None:
-                        raise GffreadError(
-                            "gffread_failed",
-                            f"unexpected gffread record id {token!r}",
-                            transcript_id=token,
-                        )
-                    if tid in result:
-                        raise GffreadError(
-                            "gffread_failed",
-                            f"duplicate gffread record id {tid!r}",
-                            transcript_id=tid,
-                        )
-                    path = out_dir / f"{len(result):04d}.fa"
-                    current_fh = open(path, "w", encoding="utf-8")
-                    current_fh.write(f">{header}\n")
-                    result[tid] = path
-                    current_id = tid
-                else:
-                    if current_fh is None or current_id is None:
-                        continue
-                    current_fh.write(line)
-    finally:
-        if current_fh is not None:
-            current_fh.close()
-    return result
-
-
 def parse_fasta_records(
     in_path: Path,
     *,
@@ -244,8 +176,8 @@ def parse_fasta_records(
     Read a gffread output file and rewrite the headers, in memory.
 
     Returns ``{transcript_id: (record bytes, sequence length)}``. The file holds the transcripts
-    of a few genes (windows are capped at 1 Mbp), so one call keeps a few MiB at most. It replaces
-    :func:`split_fasta_to_record_files` on the export path: no per-record files on the NFS scratch.
+    of a few genes (windows are capped at 1 Mbp), so one call keeps a few MiB at most. It writes no
+    per-record files on the NFS scratch.
     """
     result: dict[str, tuple[bytes, int]] = {}
     parts: list[bytes] = []

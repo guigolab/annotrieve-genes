@@ -10,7 +10,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from gene_corpus.namespaces.tiers import SEARCHABLE_NAMESPACES, TIER_A, TIER_B  # noqa: E402
+from gene_corpus.namespaces.tiers import TIER_A, TIER_B  # noqa: E402
 
 # Public prefix → SQL namespace (slash forms are not legal CURIE prefixes).
 PREFIX_TO_NAMESPACE: dict[str, str] = {
@@ -53,23 +53,6 @@ def normalize_go_accession(raw: str) -> str | None:
     if m is None:
         return None
     return f"GO:{m.group(1).zfill(7)}"
-
-
-def resolve_namespace(prefix: str) -> str | None:
-    """
-    Map a CURIE prefix to a stored namespace.
-
-    Returns None for an unknown prefix (global searchable allowlist).
-    """
-    key = prefix.strip().lower()
-    if not key:
-        return None
-    if key in PREFIX_TO_NAMESPACE:
-        ns = PREFIX_TO_NAMESPACE[key]
-        return ns if ns in SEARCHABLE_NAMESPACES else None
-    if key in SEARCHABLE_NAMESPACES:
-        return key
-    return None
 
 
 def resolve_namespace_local(prefix: str) -> str | None:

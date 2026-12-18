@@ -31,8 +31,6 @@ from services.seq_export import run_export
 from services.seq_genes import Gene
 from services.seq_request import parse_request
 
-_ASM = re.compile(r"GC[AF]_\d+\.\d+")
-
 
 def annotations(root: Path):
     """(taxid, accession, gff) of the files with a seqid table, largest index first."""

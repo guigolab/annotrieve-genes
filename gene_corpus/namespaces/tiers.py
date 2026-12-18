@@ -122,18 +122,6 @@ SEARCHABLE_NAMESPACES: frozenset[str] = frozenset(
     }
 )
 
-# Namespaces with label FTS (subset of SEARCHABLE_NAMESPACES).
-LABELED_SEARCH_NAMESPACES: frozenset[str] = frozenset(
-    {
-        "go",
-        "pfam",
-        "interpro",
-        "rfam",
-        "mirbase",
-        "uniprot/swiss-prot",
-    }
-)
-
 
 def include_in_v1(namespace: str) -> bool:
     """True when *namespace* belongs in the lean global SQL dry-run index."""
