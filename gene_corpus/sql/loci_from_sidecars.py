@@ -84,9 +84,8 @@ CREATE TABLE seqid (ord INTEGER NOT NULL, seqid_id INTEGER NOT NULL, seqid TEXT 
                     PRIMARY KEY (ord, seqid_id)) WITHOUT ROWID;
 CREATE TABLE dict_feature_type (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
 CREATE TABLE dict_biotype (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
--- n_loci: all gene rows of the name; n_sym_loci: those where the gene itself has the name as symbol.
-CREATE TABLE name_loci (name_id INTEGER PRIMARY KEY, n_loci INTEGER NOT NULL,
-                        n_sym_loci INTEGER NOT NULL);
+-- n_loci: all gene rows of the name (symbol and alias-only genes).
+CREATE TABLE name_loci (name_id INTEGER PRIMARY KEY, n_loci INTEGER NOT NULL);
 """
 
 
@@ -332,7 +331,7 @@ def build_loci(
         def flush() -> None:
             if locus_batch:
                 out.executemany("INSERT INTO locus VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", locus_batch)
-                out.executemany("INSERT INTO name_loci VALUES (?,?,?)", nl_batch)
+                out.executemany("INSERT INTO name_loci VALUES (?,?)", nl_batch)
                 locus_batch.clear()
                 nl_batch.clear()
 
@@ -344,7 +343,7 @@ def build_loci(
                                  f"{None if want is None else want[0]!r}")
             sym_ords: set[int] = set()            # bounded by the number of annotations
             alias_ords: set[int] = set()
-            n_genes = n_sym_genes = 0
+            n_genes = 0
             # Rows arrive by (ord, local_id): one gene at a time, never all loci of the name.
             for (ord_, local_id), gene_rows in groupby(grp, key=itemgetter(2, 3)):
                 locus = None
@@ -358,7 +357,6 @@ def build_loci(
                             locus = [sid, start, end, strand, ft, bt, 1, gid, pname]
                 locus_batch.append((n_names, ord_, local_id, *locus))
                 n_genes += 1
-                n_sym_genes += locus[6] == 0
                 if len(locus_batch) >= INSERT_BATCH:
                     flush()
             if len(sym_ords) != want[1] or len(alias_ords - sym_ords) != want[2]:
@@ -366,7 +364,7 @@ def build_loci(
                                  f"alias_only={len(alias_ords - sym_ords)} differ from presence "
                                  f"({want[1]}, {want[2]})")
             n_loci += n_genes
-            nl_batch.append((n_names, n_genes, n_sym_genes))
+            nl_batch.append((n_names, n_genes))
             if time.time() - last_log > 30:
                 last_log = time.time()
                 log(f"level 2: {n_names:,} names, {n_loci:,} loci (at {name!r}) "
