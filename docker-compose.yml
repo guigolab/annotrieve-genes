@@ -42,11 +42,12 @@ services:
     # get up to gunicorn's --graceful-timeout (50 s). Docker's default 10 s would kill them first.
     stop_grace_period: 60s
     # Hard memory limit for the whole container (both workers, /dev/shm and child processes);
-    # memswap_limit equal to mem_limit = no swap. 3 GB for the API (CLAUDE.md); worst case:
+    # memswap_limit equal to mem_limit = no swap. 4.5 GB for the API (CLAUDE.md; host 11.7 GB, the
+    # other containers about 3 GB, sync capped at 2 GB); worst case:
     # /dev/shm index copies ~0.6 GB, GFF indexes 3 x 256 MB per worker (shared with the
     # requests that read GFFs) + gffread 4 x 128 MB, two batches of sequence per download.
-    mem_limit: 3g
-    memswap_limit: 3g
+    mem_limit: 4608m
+    memswap_limit: 4608m
     # /dev/shm holds the search index copy (310 MB; room for two during a data-version switch).
     shm_size: 1g
     # Container logs are kept on local disk: at most 3 x 10 MB.
