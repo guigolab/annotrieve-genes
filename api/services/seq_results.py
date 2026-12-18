@@ -328,6 +328,12 @@ def active_downloads(owner: str, lane: str, ents=None) -> int:
                and lane_of(st) == lane)
 
 
+def running_downloads(lane: str, ents=None) -> int:
+    """Downloads of the group that are running now (they share the group's NCBI budget)."""
+    return sum(1 for _d, st in (entries() if ents is None else ents)
+               if st and st.get("state") == "running" and lane_of(st) == lane)
+
+
 def max_active(lane: str) -> int:
     return int(settings.DOWNLOADS_KEY_IP_MAX_ACTIVE if lane == USER_KEY
                else settings.SEQUENCES_IP_MAX_ACTIVE)

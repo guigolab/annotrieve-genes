@@ -36,6 +36,7 @@ from services.seq_results import (
     admit,
     check_active,
     recent_entries,
+    running_downloads,
     lane_of,
     max_active,
     move_to_own_key,
@@ -264,16 +265,24 @@ def get_download_quota(request: Request):
     ents = recent_entries()
     return {**q, "active": active_downloads(owner, SERVER, ents), "max_active": max_active(SERVER),
             "free_max_genes": int(settings.DOWNLOADS_FREE_MAX_GENES),
-            "requests_per_s": _rate(get_ncbi_client()), "slots": int(settings.DOWNLOADS_SERVER_SLOTS),
+            "requests_per_s": _rate(get_ncbi_client(), _sharers(ents)),
+            "slots": int(settings.DOWNLOADS_SERVER_SLOTS),
             "own_key": {"active": active_downloads(owner, USER_KEY, ents),
                         "max_active": max_active(USER_KEY),
                         "slots": int(settings.DOWNLOADS_KEY_SLOTS),
                         "requests_per_s": float(settings.NCBI_USER_KEY_RATE_PER_S)}}
 
 
-def _rate(client) -> float | None:
+def _sharers(ents) -> int:
+    """Downloads that would share the service key's budget with one asked for now: the running
+    ones plus it, never more than the slots (a queued one waits for a slot)."""
+    return max(1, min(running_downloads(SERVER, ents) + 1, int(settings.DOWNLOADS_SERVER_SLOTS)))
+
+
+def _rate(client, sharers: int = 1) -> float | None:
+    """Requests per second a download asked for now can expect: the budget split equally."""
     interval = client.rate_interval
-    return round(1.0 / interval, 1) if interval > 0 else None
+    return round(1.0 / (interval * sharers), 1) if interval > 0 else None
 
 
 def _refused(exc: Refused) -> HTTPException:

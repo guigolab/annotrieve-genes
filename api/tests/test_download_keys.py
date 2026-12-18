@@ -367,3 +367,24 @@ def test_downloads_on_the_service_key_split_its_budget_while_they_run(keyed, mon
     runner.join(20)
     assert all(read_status(i)["state"] == "done" for i in ids)
     assert group.members == 0                                    # and they gave it back
+
+
+def test_quota_rate_is_the_share_a_download_asked_for_now_would_get(monkeypatch):
+    """requests_per_s is the budget split with the downloads running now, not the whole pool."""
+    import routers.downloads as dl
+
+    class Pool:                                    # a 27 req/s budget
+        rate_interval = 1 / 27
+
+    def running(n, lane="server"):
+        return [(None, {"state": "running", "lane": lane}) for _ in range(n)]
+
+    monkeypatch.setattr(settings_mod.settings, "DOWNLOADS_SERVER_SLOTS", 3)
+    rate = lambda ents: dl._rate(Pool(), dl._sharers(ents))  # noqa: E731
+    assert rate([]) == 27.0                                        # nothing running: all of it
+    assert rate(running(1)) == 13.5                                # one running: half each
+    assert rate(running(2)) == 9.0
+    assert rate(running(3)) == 9.0                                 # full: a queued one waits for a slot
+    assert rate(running(2, "user_key")) == 27.0                    # own-key downloads use their own budget
+    assert rate([(None, {"state": "queued"})]) == 27.0             # queued ones do not share yet
+    assert dl._rate(type("Off", (), {"rate_interval": 0.0})(), 3) is None
