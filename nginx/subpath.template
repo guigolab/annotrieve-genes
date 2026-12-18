@@ -7,10 +7,8 @@ map $request_method $global_limit_key {
 }
 limit_req_zone $global_limit_key zone=genes_global:1m rate=50r/s;
 
-# The last entry, as api/helpers/client_ip.py takes it (TRUSTED_PROXY_HOPS=1): Traefik appends the address
-# it saw, while a client can write the leading entries itself.
 map $http_x_forwarded_for $real_client_ip {
-    ~([^,\s]+)(?:\s*,)*\s*$ $1;
+    ~^([^,\s]+) $1;
     default $remote_addr;
 }
 
