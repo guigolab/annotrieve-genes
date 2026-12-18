@@ -398,3 +398,48 @@ def test_quota_route_reports_the_share_of_the_running_downloads(keyed):
     assert client.get("/downloads/quota").json()["requests_per_s"] == 1000.0     # queued: shares nothing yet
     write_status(rid, state="running")
     assert client.get("/downloads/quota").json()["requests_per_s"] == 500.0      # one running: half
+
+
+def test_a_full_container_makes_the_next_download_wait_in_the_queue(keyed, monkeypatch):
+    import services.seq_runner as runner_mod
+    client, ncbi, limits = keyed
+    stop_runner()
+    limits.SEQUENCES_IP_MAX_ACTIVE = 0
+    monkeypatch.setattr(settings_mod.settings, "DOWNLOADS_SERVER_SLOTS", 2)
+    monkeypatch.setattr(runner_mod, "memory_fraction", lambda: 0.9)       # above the 75% default
+    ids = [post(client, _variant(i)).json()["id"] for i in range(2)]
+    ncbi.hold.clear()
+    runner = threading.Thread(target=run_pending_once)
+    runner.start()
+    wait_for(lambda: any(read_status(i)["state"] == "running" for i in ids))
+    time.sleep(0.5)
+    states = [read_status(i)["state"] for i in ids]
+    assert sorted(states) == ["queued", "running"], states                # one runs, one waits
+    monkeypatch.setattr(runner_mod, "memory_fraction", lambda: 0.2)       # memory is free again
+    wait_for(lambda: all(read_status(i)["state"] == "running" for i in ids))
+    ncbi.hold.set()
+    runner.join(20)
+    assert all(read_status(i)["state"] == "done" for i in ids)             # nobody was dropped
+
+
+def test_memory_fraction_reads_the_container_limit(tmp_path, monkeypatch):
+    import helpers.cgroup_mem as cg
+
+    def files(current, limit, stat):
+        (tmp_path / "cur").write_text(str(current))
+        (tmp_path / "lim").write_text(str(limit))
+        (tmp_path / "stat").write_text(stat)
+        return (str(tmp_path / "cur"), str(tmp_path / "lim"), str(tmp_path / "stat"))
+
+    gone = ("/nonexistent/a", "/nonexistent/b", "/nonexistent/c", "x")
+    v2 = files(3000, 4000, "anon 1\ninactive_file 1000\n") + ("inactive_file",)
+    monkeypatch.setattr(cg, "_V2", v2)
+    monkeypatch.setattr(cg, "_V1", gone)
+    assert cg.memory_fraction() == 0.5                    # 3000 used, 1000 of it droppable cache
+    monkeypatch.setattr(cg, "_V2", files(3000, "max", "") + ("inactive_file",))
+    assert cg.memory_fraction() is None                   # no limit set
+    monkeypatch.setattr(cg, "_V2", gone)
+    monkeypatch.setattr(cg, "_V1", files(900, 1000, "total_inactive_file 100\n") + ("total_inactive_file",))
+    assert cg.memory_fraction() == 0.8                    # cgroup v1
+    monkeypatch.setattr(cg, "_V1", gone)
+    assert cg.memory_fraction() is None                   # not in a container

@@ -159,6 +159,9 @@ class Settings:
     DOWNLOADS_SERVER_SLOTS: int = _env_int("DOWNLOADS_SERVER_SLOTS", 3)
     DOWNLOADS_KEY_SLOTS: int = _env_int("DOWNLOADS_KEY_SLOTS", 3)
     DOWNLOADS_KEY_IP_MAX_ACTIVE: int = _env_int("DOWNLOADS_KEY_IP_MAX_ACTIVE", 3)
+    # The runner starts no further download while others run and the container's memory is above
+    # this percent of its limit; the download stays queued. Never holds the only one. 0 = off.
+    DOWNLOADS_START_BELOW_MEM_PCT: int = _env_int("DOWNLOADS_START_BELOW_MEM_PCT", 75)
     # Users' keys are held in RAM only, one file per download, until it ends. Default
     # /dev/shm/annotrieve-keys: shared by the workers, gone when the container restarts.
     DOWNLOADS_KEY_DIR: str = os.getenv("DOWNLOADS_KEY_DIR", "")

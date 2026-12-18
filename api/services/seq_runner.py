@@ -33,6 +33,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+from helpers.cgroup_mem import memory_fraction
 from helpers.cursor import QueryError
 from helpers.ncbi_eutils import get_ncbi_client
 from services import seq_keys
@@ -358,14 +359,37 @@ def _run_one(rid: str, first: dict, stoppable: bool, finished: threading.Event) 
         finished.set()
 
 
+_held_for_memory = False
+
+
+def _memory_tight() -> bool:
+    """True when the container is nearly full: the next download waits in the queue."""
+    global _held_for_memory
+    limit = int(settings.DOWNLOADS_START_BELOW_MEM_PCT)
+    used = memory_fraction() if limit > 0 else None
+    tight = used is not None and used * 100 > limit
+    if tight != _held_for_memory:                   # log the change, not every pass
+        _held_for_memory = tight
+        logger.warning("downloads: %s (memory %.0f%% of the limit, threshold %d%%)",
+                       "no new download starts" if tight else "starting downloads again",
+                       100 * (used or 0.0), limit)
+    return tight
+
+
 def _fill(running: dict[str, _Running], stoppable: bool, finished: threading.Event,
           passed: set[str]) -> int:
-    """Start queued downloads while their group has a free slot; returns how many were started."""
+    """Start queued downloads while their group has a free slot; returns how many were started.
+    With others running and memory nearly full, none starts (it stays queued).
+
+    shortcut: several can start in one pass before any has used memory; the shared pools
+    (``seq_slots``) bound what they use. Upgrade when that is not enough."""
     started = 0
     ents = None           # one scan of the queue for this pass (it reads every status on NFS)
     for lane in (SERVER, USER_KEY):
         while sum(r.lane == lane for r in running.values()) < _slots(lane):
             if stoppable and _stop.is_set():
+                return started
+            if running and _memory_tight():
                 return started
             if ents is None:
                 ents = entries()
