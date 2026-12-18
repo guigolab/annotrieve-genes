@@ -186,9 +186,15 @@ def _open_source(req: SeqRequest) -> Source:
         raise http_for_query_error(exc) from exc
 
 
-def _count(src: Source, req: SeqRequest):
+def _count(src: Source, req: SeqRequest, *, dry_run: bool = False):
+    """Genes of the request. ``ids`` mode is counted from the request; only the dry run's base-pair
+    bound reads the gene shards, so that read takes a plan slot (503 ``plan_busy``) and a time budget."""
     try:
-        return src.count(req.max_genes)
+        if req.ids is not None and dry_run:
+            with plan_slot():
+                return src.count(req.max_genes,
+                                 budget_s=float(settings.SEQUENCES_PRECOUNT_BUDGET_S))
+        return src.count(req.max_genes, with_bp=False)
     except QueryError as exc:
         raise http_for_query_error(exc) from exc
 
@@ -357,7 +363,7 @@ def create_download(body: DownloadBody, request: Request,
         purge_expired()
         status = read_status(rid)
         if dry_run:
-            counted = _count(src, req)
+            counted = _count(src, req, dry_run=True)
             plan = _count_plan(src, req, counted)
             return {
                 "data_version": src.data_version, "id": rid,
@@ -536,7 +542,7 @@ def get_gene_transcripts(
 
 def _count_cap(src: Source, cap: int):
     try:
-        return src.count(cap)
+        return src.count(cap, with_bp=False)
     except QueryError as exc:
         raise http_for_query_error(exc) from exc
 

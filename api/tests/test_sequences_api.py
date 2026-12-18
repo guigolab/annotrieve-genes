@@ -1393,6 +1393,43 @@ def test_ids_dry_run_counts_without_a_download(ids_client):
     assert client.get("/downloads/quota").json()["used"] == 0
 
 
+def test_ids_are_counted_from_the_request_without_opening_a_gene_shard(ids_client, monkeypatch):
+    from services import seq_genes
+    client, _ = ids_client
+    body = {"action": "cds", "ids": {"ann0": ["gene-1", "gene-2"], "ghost": ["x"]}}
+    opened = []
+    real = seq_genes.open_shard
+    monkeypatch.setattr(seq_genes, "open_shard", lambda a: opened.append(a) or real(a))
+    est = estimate(client, {**body, "max_genes": 3}).json()
+    assert est["n_genes"] == 3 and est["complete"] is True and est["est_bp_upper_bound"] == 2 * 51
+    opened.clear()
+    over = estimate(client, {**body, "max_genes": 2}).json()
+    assert over["n_genes"] is None and over["n_genes_at_least"] == 3 and over["over_limit"] is True
+    assert over["est_bp_upper_bound"] is None
+    r = client.post("/downloads", json={**body, "max_genes": 2})       # the cap is checked, no shard read
+    assert r.status_code == 413 and r.json()["detail"]["code"] == "too_many_genes"
+    assert opened == []
+
+
+def test_the_ids_dry_run_takes_a_plan_slot_and_stops_reading_shards_after_the_budget(
+        ids_client, monkeypatch):
+    import threading
+    from helpers import concurrency
+    from settings import settings
+    client, _ = ids_client
+    body = {"action": "cds", "ids": {"ann0": ["gene-1", "gene-2"]}}
+    monkeypatch.setattr(settings, "SEQUENCES_PRECOUNT_BUDGET_S", 0.0)       # no time to read shards
+    est = estimate(client, body).json()
+    assert est["n_genes"] == 2 and est["est_bp_upper_bound"] is None and est["over_limit"] is False
+    taken = threading.Semaphore(1)
+    taken.acquire()
+    monkeypatch.setattr(concurrency, "_PLAN_SEMAPHORE", taken)
+    r = estimate(client, body)
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "plan_busy"
+    # The sequence count of a real POST is gated by the same slot.
+    assert client.post("/downloads", json={**body, "transcript": "all"}).status_code == 503
+
+
 @pytest.mark.parametrize("taxid,field", [(9606, "9606"), (0, "NA"), (None, "NA")])
 def test_the_defline_carries_the_taxon_id_after_the_organism(taxid, field):
     from types import SimpleNamespace

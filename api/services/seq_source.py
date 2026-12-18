@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -34,7 +35,7 @@ def _convert(exc: Exception) -> SeqError:
 class Counted:
     n_genes: int
     complete: bool           # False when counting stopped at the cap
-    bp_upper_bound: int
+    bp_upper_bound: int | None     # None: not counted (ids mode: out of time, over the cap or skipped)
     n_annotations: int | None = None
 
 
@@ -100,8 +101,17 @@ class Source:
                                                  self.req.loci):
                 yield entry.locus_ref, gene, reason
 
-    def count(self, cap: int) -> Counted:
-        """Count genes up to ``cap`` (+1 to detect overflow); cheap compared with the export."""
+    def count(self, cap: int, *, with_bp: bool = True, budget_s: float | None = None) -> Counted:
+        """Count genes up to ``cap`` (+1 to detect overflow); cheap compared with the export.
+
+        ``ids`` mode gives exactly one item per named id (the ids are de-duplicated), so the count
+        is read from the request and no gene shard is opened; only the base-pair bound needs the
+        shards, and that is read when ``with_bp`` is set, within ``budget_s`` (else it is None).
+        """
+        if self.req.ids is not None:
+            n = min(sum(len(values) for _aid, values in self.req.ids), cap + 1)
+            bp = self._ids_bp(budget_s) if with_bp and n <= cap else None
+            return Counted(n, n <= cap, bp)
         n = bp = 0
         for _ref, gene, _reason in self.items():
             n += 1
@@ -110,3 +120,13 @@ class Source:
             if n > cap:
                 return Counted(n, False, bp)
         return Counted(n, True, bp)
+
+    def _ids_bp(self, budget_s: float | None) -> int | None:
+        deadline = None if budget_s is None else time.monotonic() + budget_s
+        bp = 0
+        for _ref, gene, _reason in self.items():
+            if gene is not None:
+                bp += max(0, gene.end - gene.start + 1)
+            if deadline is not None and time.monotonic() > deadline:
+                return None
+        return bp
