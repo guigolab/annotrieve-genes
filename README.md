@@ -313,6 +313,34 @@ How much of each clade a name search can reach: per taxid (at most 500), `n_anno
 
 Readiness of the published index: `status`, `data_version`, `index` (`ram` or `disk`), `lookup`, `loci`. When the build recorded them, `corpus` gives `n_annotations` and `n_annotations_with_names` (annotations whose GFF carries at least one gene name), so a client can say how much of the corpus a name search can reach, `built_at` gives when the index was built (UTC) and `catalogue_date` when the Annotrieve report it mirrors was read. Once the [daily sync](#daily-sync-with-annotrieve) has run, `sync` gives its `started_at`, `finished_at`, `outcome` (`published`, `unchanged` or `failed`), `failed_step` and `data_version`, `n_warnings` when the run left warnings (their text is in `sync_status.json` only), and `large_drop` (`removed`, `previous`) while a drop of more than 10% of the catalogue is being mirrored; a failed sync does not change `status`, since the published index still serves. `503` with `status: unavailable` when nothing is published.
 
+## Deploying an update
+
+On the server (`/home/vmadmin/annotrieve-xrefs`), at a quiet time and not around 07:00 Madrid, when the sync runs.
+Downloads that are running go back to the queue; one on a user's own NCBI key fails with `ncbi_key_lost`.
+
+```bash
+git pull --ff-only origin main
+docker tag annotrieve-genes:latest annotrieve-genes:before-update      # to roll back
+docker compose up -d --build annotrieve-genes-api                      # API only
+docker compose restart annotrieve-genes-nginx                          # finds the new API container
+docker compose ps                                                      # the API must say healthy
+curl -s https://genome.crg.es/annotrieve-genes/api/v1/health
+curl -s https://genome.crg.es/annotrieve-genes/api/v1/downloads/quota  # limit, requests_per_s, slots
+```
+
+- Settings that differ per host live in `.env` (not in git): `NCBI_API_KEY`, `NCBI_RATE_PER_S` (about 27
+  for a 30 req/s key), `DOWNLOADS_PER_DAY` (0 = no daily limit), `GENE_CORPUS_UID/GID`.
+  A change in `.env` needs `docker compose up -d annotrieve-genes-api` (a restart is not enough).
+- The sync container uses the same image but keeps running the old one until it is recreated:
+  `docker compose up -d annotrieve-genes-sync`, outside the sync window.
+- Roll back: `docker tag annotrieve-genes:before-update annotrieve-genes:latest`, then
+  `docker compose up -d --no-build annotrieve-genes-api` (and `git checkout` the old commit if the compose file changed).
+- Client address: the API and the nginx log both use the first `X-Forwarded-For` entry, as Annotrieve does;
+  after a deploy, the `ip` field of `/data/annotrieve-xrefs/logs/api.log` must show visitors, not the proxy.
+- Memory: the API container is capped at 4.5 GB. The runner starts no further download while the container
+  uses more than `DOWNLOADS_START_BELOW_MEM_PCT` (75) percent of it. Watch `docker stats annotrieve-genes-api`
+  during the first big download. `tools/stress_downloads.py` starts real downloads and samples the container.
+
 ## Building the served files
 
 The API reads files built from the per-annotation shards (`<work-dir>/per_gff/<annotation_id>/genes.sqlite`). Run from the repository root:
