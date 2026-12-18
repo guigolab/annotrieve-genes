@@ -164,6 +164,47 @@ def test_gone_annotation_leaves_the_index_at_once_and_its_shard_after_four_weeks
         (ord_a1, "indexed", 0)
 
 
+def test_remove_absent_shards_keeps_27_days_removes_28_skips_symlinks_and_marks_after_delete(
+        tmp_path, monkeypatch):
+    from gene_corpus.sql.manifest import open_manifest
+    per_gff = tmp_path / "per_gff"
+    for aid in ("d27", "d28", "locked"):
+        (per_gff / aid).mkdir(parents=True)
+        (per_gff / aid / "genes.sqlite").write_bytes(b"x")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("not ours")
+    (per_gff / "link").symlink_to(outside, target_is_directory=True)
+    conn = open_manifest(tmp_path / "manifest.sqlite")
+    # today = 2026-02-01: d27 first missed 27 days before, the others 28 days before.
+    for ord_, (aid, since) in enumerate([("d27", "2026-01-05"), ("d28", "2026-01-04"),
+                                         ("link", "2026-01-04"), ("locked", "2026-01-04")], 1):
+        conn.execute("INSERT INTO annotation (ord, annotation_id, source_database, in_catalogue, "
+                     "status, missing_since, shard_fingerprint) VALUES (?, ?, 'RefSeq', 0, "
+                     "'indexed', ?, 'fp')", (ord_, aid, since))
+    conn.commit()
+    real_rmtree = sync_mod.shutil.rmtree
+
+    def rmtree(path, *a, **k):
+        if Path(path).name == "locked":
+            raise OSError("busy")
+        return real_rmtree(path, *a, **k)
+
+    monkeypatch.setattr(sync_mod.shutil, "rmtree", rmtree)
+    errors: list[str] = []
+    removed = sync_mod.remove_absent_shards(conn, per_gff, 4, errors, today="2026-02-01")
+    assert removed == ["d28"]
+    assert (per_gff / "d27").is_dir() and not (per_gff / "d28").exists()
+    assert (per_gff / "link").is_symlink() and (outside / "keep.txt").read_text() == "not ours"
+    assert (per_gff / "locked" / "genes.sqlite").is_file() and len(errors) == 1
+    status = dict(conn.execute("SELECT annotation_id, status FROM annotation"))
+    assert status == {"d27": "indexed", "d28": "removed", "link": "indexed", "locked": "indexed"}
+    assert conn.execute("SELECT shard_fingerprint FROM annotation WHERE annotation_id='locked'"
+                        ).fetchone()[0] == "fp"
+    with pytest.raises(OSError):                       # without an errors list the failure is raised
+        sync_mod.remove_absent_shards(conn, per_gff, 4, None, today="2026-02-01")
+
+
 def test_retries_in_one_week_count_absence_once(env, monkeypatch):
     work, _ = env
     run_sync(env, ["a0", "a1"])
