@@ -119,8 +119,13 @@ class Settings:
     # Concurrent GFF-reading requests (/transcripts, the sequence count of POST /downloads) per
     # worker. Their open indexes come from the RESOLVE_WORKERS pool below, not on top of it.
     SEQUENCES_PLAN_MAX_INFLIGHT: int = _env_int("SEQUENCES_PLAN_MAX_INFLIGHT", 3)
+    # Batches of one download whose NCBI windows are fetched at the same time (the download's
+    # NCBI_WORKERS threads are split between them). 2 keeps NCBI busy while the next batch is read
+    # from the GFFs and while the slowest window of a batch is awaited (about 1.4x faster than 1);
+    # more only queues behind the request rate. 1 = one batch at a time.
+    SEQUENCES_FETCH_BATCHES: int = _env_int("SEQUENCES_FETCH_BATCHES", 2)
     # A batch ends at this many genes or this many base pairs of genes, whichever comes first
-    # (a download holds two batches of fetched sequence).
+    # (a download holds SEQUENCES_FETCH_BATCHES + 1 batches of fetched sequence).
     SEQUENCES_BATCH_GENES: int = _env_int("SEQUENCES_BATCH_GENES", 50)
     SEQUENCES_BATCH_BP: int = _env_int("SEQUENCES_BATCH_BP", 8_000_000)
     # Per gunicorn worker, shared by ALL running downloads and the GFF-reading requests

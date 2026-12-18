@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -193,3 +194,110 @@ def test_a_genomic_download_with_flank_is_accepted(seq_client):
     assert estimate(client, body).status_code == 200
     r = dl(client, body)
     assert r.status_code == 200 and "buffer=50" in r.text
+
+
+# --- the export fetches several batches of NCBI windows at once -------------------------------
+
+TP53 = {"action": "cds", "query": {"names": ["tp53"], "alias": "off"}}
+
+
+def _export(tmp_path, *, depth, threads=8, batch_genes=1, fetch=None, check=None):
+    """run_export of the fixture's tp53 genes, one gene per batch; returns (result, out_dir)."""
+    from helpers.ncbi_eutils import get_ncbi_client
+    from services import seq_export as se
+    from services.seq_request import parse_request
+    from services.seq_source import Source
+
+    s = settings_mod.settings
+    s.SEQUENCES_FETCH_BATCHES, s.SEQUENCES_BATCH_GENES = depth, batch_genes
+    req = parse_request(dict(TP53))
+    src = Source(req)
+    out = tmp_path / f"out-{depth}"
+    try:
+        result = se.run_export(req, src.items(), out_dir=out, total=None, progress=None,
+                               client=get_ncbi_client(), fetch_threads=threads,
+                               check=check or (lambda: None), data_version=src.data_version,
+                               catalogue_date=src.catalogue_date)
+        return result, out
+    finally:
+        src.close()
+
+
+@pytest.fixture()
+def fetch_batches(seq_client):
+    saved = settings_mod.settings.SEQUENCES_FETCH_BATCHES
+    yield
+    settings_mod.settings.SEQUENCES_FETCH_BATCHES = saved
+
+
+def test_the_result_does_not_depend_on_how_many_batches_are_fetched_at_once(
+        seq_client, fetch_batches, tmp_path):
+    outputs = {}
+    for depth in (1, 2, 4):
+        result, out = _export(tmp_path, depth=depth)
+        assert result.n_genes >= 3                      # several batches, so they can overlap
+        outputs[depth] = ((out / "result.fa").read_bytes(), result.n_sequences)
+    assert outputs[2] == outputs[1] and outputs[4] == outputs[1]
+
+
+def test_batches_are_fetched_together_each_with_its_share_of_the_threads(
+        seq_client, fetch_batches, tmp_path, monkeypatch):
+    import threading
+
+    from services import seq_export as se
+
+    real, lock = se._fetch_windows, threading.Lock()
+    state = {"now": 0, "max": 0, "threads": set()}
+
+    def slow(windows, deadline, client, threads, check):
+        with lock:
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+            state["threads"].add(threads)
+        time.sleep(0.15)
+        try:
+            return real(windows, deadline, client, threads, check)
+        finally:
+            with lock:
+                state["now"] -= 1
+
+    monkeypatch.setattr(se, "_fetch_windows", slow)
+    for depth, expected_threads in ((1, 8), (2, 4)):
+        state.update(now=0, max=0, threads=set())
+        _export(tmp_path, depth=depth, threads=8)
+        assert state["max"] == depth and state["threads"] == {expected_threads}, depth
+
+
+def test_a_failed_fetch_ends_the_export_and_leaves_no_partial_files(
+        seq_client, fetch_batches, tmp_path, monkeypatch):
+    from services import seq_export as se
+    from services.seq_resolve import SeqError
+
+    real, calls = se._fetch_windows, []
+
+    def failing(windows, deadline, client, threads, check):
+        calls.append(1)
+        if len(calls) == 2:
+            raise SeqError("ncbi_unavailable", "NCBI refused the key", status=503)
+        return real(windows, deadline, client, threads, check)
+
+    monkeypatch.setattr(se, "_fetch_windows", failing)
+    with pytest.raises(SeqError, match="refused"):
+        _export(tmp_path, depth=2)
+    assert sorted(p.name for p in (tmp_path / "out-2").iterdir()) == []
+
+
+def test_a_cancel_between_fetches_stops_the_export(seq_client, fetch_batches, tmp_path):
+    class Cancelled(Exception):
+        pass
+
+    seen = []
+
+    def check():
+        seen.append(1)
+        if len(seen) > 3:
+            raise Cancelled()
+
+    with pytest.raises(Cancelled):
+        _export(tmp_path, depth=2, check=check)
+    assert sorted(p.name for p in (tmp_path / "out-2").iterdir()) == []

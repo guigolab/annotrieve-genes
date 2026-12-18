@@ -17,9 +17,9 @@ import os
 import shutil
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -440,13 +440,15 @@ def run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path,
                fetch_threads: int | None = None, check: Check | None = None,
                data_version: str | None = None, catalogue_date: str | None = None) -> ExportResult:
     """
-    Three stages per batch of genes: *prepare* (resolve in the GFFs, fetch NCBI windows), *process*
-    (gffread, a few groups at a time) and *write* (in request order). Prepare of batch k+1 runs in a
-    thread while batch k is processed, so the NCBI wait is hidden behind gffread.
+    Four stages per batch of genes: *resolve* (read the GFFs; one batch at a time), *fetch* (NCBI
+    windows; ``SEQUENCES_FETCH_BATCHES`` batches at once, each with its share of the fetch threads),
+    *process* (gffread, a few groups at a time) and *write* (in request order). Resolving batch k+1
+    and fetching batches k and k+1 overlap, so NCBI is not left idle while the GFFs are read or while
+    the slowest window of a batch is awaited (the request rate, not us, is then the limit).
 
-    Memory: two batches of NCBI windows per download (a batch ends at ``SEQUENCES_BATCH_GENES``
-    genes or ``SEQUENCES_BATCH_BP``); open GFF indexes and gffread children are shared by all running
-    downloads (see ``seq_slots``).
+    Memory: up to ``SEQUENCES_FETCH_BATCHES`` + 1 batches of NCBI windows per download (a batch ends
+    at ``SEQUENCES_BATCH_GENES`` genes or ``SEQUENCES_BATCH_BP``); open GFF indexes and gffread
+    children are shared by all running downloads (see ``seq_slots``).
 
     ``client`` is the NCBI client to spend (default: the service's own key). ``data_version`` and
     ``catalogue_date`` go into the ``#`` header of the report (``report_header``).
@@ -467,6 +469,8 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
     out_dir.mkdir(parents=True, exist_ok=True)
     n_resolvers = max(1, int(settings.SEQUENCES_RESOLVE_WORKERS))
     n_gffread = max(1, int(settings.SEQUENCES_GFFREAD_WORKERS))
+    depth = max(1, int(settings.SEQUENCES_FETCH_BATCHES))
+    batch_threads = max(1, fetch_threads // depth)   # the download's threads stay fetch_threads
     resolvers = [GeneResolver(req.action.value, req.rule, req.buffer_bp, trim_on_evict=False)
                  for _ in range(n_resolvers)]
     fasta_part, manifest_part = out_dir / "result.fa.part", out_dir / "manifest.tsv.part"
@@ -487,7 +491,8 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
                             res.rule if res else "", res.n_candidates if res else 0,
                             reason, 0, message))
 
-    def prepare(batch: list[Item], rpool: ThreadPoolExecutor) -> _Prepared:
+    def prepare(batch: list[Item], rpool: ThreadPoolExecutor) -> list:
+        """Resolve one batch in the GFFs: its slots, in request order."""
         if time.monotonic() > deadline:
             raise SeqError("sequences_timeout", "sequences request exceeded its deadline",
                            status=504)
@@ -521,16 +526,22 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
             list(rpool.map(work, active))
         release_memory()
 
+        return slots
+
+    def fetch(resolved: Future) -> _Prepared:
+        """Fetch the NCBI windows of a resolved batch."""
+        slots = resolved.result()
         ok = [r for _, _, r, reason, _ in slots if r is not None and not reason]
         parent, fetched = ({}, {})
         if ok:
             parent, fetched = _fetch_windows([r.window for r in ok], deadline, client,
-                                             fetch_threads, check)
+                                             batch_threads, check)
         return _Prepared(slots, parent, fetched)
 
     try:
         with open(fasta_part, "wb") as fasta, open(manifest_part, "w", encoding="utf-8") as manifest, \
-                ThreadPoolExecutor(1, thread_name_prefix="seq-prepare") as prefetch, \
+                ThreadPoolExecutor(1, thread_name_prefix="seq-resolve1") as resolving, \
+                ThreadPoolExecutor(depth, thread_name_prefix="seq-fetch") as fetching, \
                 ThreadPoolExecutor(n_resolvers, thread_name_prefix="seq-resolve") as rpool, \
                 ThreadPoolExecutor(n_gffread, thread_name_prefix="seq-gffread") as gpool:
             manifest.write("\t".join(MANIFEST_COLUMNS) + "\n")
@@ -593,12 +604,11 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
                                             "ok", cand.transcript_id, entry.res.rule,
                                             entry.res.n_candidates, "", length, ""))
 
-            pending: tuple | None = None
+            pending: deque[tuple[Future, int]] = deque()      # fetches, oldest first
 
             def finish() -> None:
-                nonlocal pending, n_genes
-                fut, size = pending
-                pending = None
+                nonlocal n_genes
+                fut, size = pending.popleft()
                 prep = fut.result()
                 process(prep)
                 n_genes += size
@@ -606,11 +616,10 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
                     progress(n_genes, total, counts)
 
             def submit(batch: list[Item]) -> None:
-                nonlocal pending
-                fut = prefetch.submit(prepare, batch, rpool)
-                if pending is not None:
+                resolved = resolving.submit(prepare, batch, rpool)
+                pending.append((fetching.submit(fetch, resolved), len(batch)))
+                while len(pending) > depth:
                     finish()
-                pending = (fut, len(batch))
 
             batch: list[Item] = []
             batch_bp = 0
@@ -624,9 +633,11 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
                     batch, batch_bp = [], 0
             if batch:
                 submit(batch)
-            if pending is not None:
+            while pending:
                 finish()
     except BaseException:
+        for fut, _ in pending:                 # fetches not yet started are dropped
+            fut.cancel()
         fasta_part.unlink(missing_ok=True)
         manifest_part.unlink(missing_ok=True)
         raise
