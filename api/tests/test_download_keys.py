@@ -300,7 +300,9 @@ def test_a_download_that_starts_while_its_position_is_read_is_not_an_error(keyed
 
 @pytest.mark.parametrize("stopper", ["cancel", "stop"])
 def test_a_cancel_or_stop_does_not_wait_for_the_rest_of_the_batch(tmp_path, stopper):
-    from services.seq_export import _fetch_windows
+    from concurrent.futures import ThreadPoolExecutor
+
+    from services.seq_export import _collect, _submit_windows
     sent = []
 
     def handler(request):
@@ -317,8 +319,13 @@ def test_a_cancel_or_stop_does_not_wait_for_the_rest_of_the_batch(tmp_path, stop
         raise Stop()
 
     windows = [GenomicWindow(f"NC_{i}.1", 1, 4) for i in range(60)]
-    with pytest.raises(Stop):
-        _fetch_windows(windows, time.monotonic() + 30, client, 2, check)
+    pool = ThreadPoolExecutor(2)
+    try:
+        _, futures = _submit_windows(windows, pool, client)
+        with pytest.raises(Stop):
+            _collect(futures, time.monotonic() + 30, client, check)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)       # what the export does on a stop
     assert len(sent) < 10
     client.close()
 

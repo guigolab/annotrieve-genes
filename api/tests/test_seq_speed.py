@@ -196,12 +196,12 @@ def test_a_genomic_download_with_flank_is_accepted(seq_client):
     assert r.status_code == 200 and "buffer=50" in r.text
 
 
-# --- the export fetches several batches of NCBI windows at once -------------------------------
+# --- the export queues the NCBI windows of several batches on one pool --------------------------
 
 TP53 = {"action": "cds", "query": {"names": ["tp53"], "alias": "off"}}
 
 
-def _export(tmp_path, *, depth, threads=8, batch_genes=1, fetch=None, check=None):
+def _export(tmp_path, *, depth, threads=8, batch_genes=1, check=None, name=None):
     """run_export of the fixture's tp53 genes, one gene per batch; returns (result, out_dir)."""
     from helpers.ncbi_eutils import get_ncbi_client
     from services import seq_export as se
@@ -212,7 +212,7 @@ def _export(tmp_path, *, depth, threads=8, batch_genes=1, fetch=None, check=None
     s.SEQUENCES_FETCH_BATCHES, s.SEQUENCES_BATCH_GENES = depth, batch_genes
     req = parse_request(dict(TP53))
     src = Source(req)
-    out = tmp_path / f"out-{depth}"
+    out = tmp_path / (name or f"out-{depth}")
     try:
         result = se.run_export(req, src.items(), out_dir=out, total=None, progress=None,
                                client=get_ncbi_client(), fetch_threads=threads,
@@ -223,71 +223,120 @@ def _export(tmp_path, *, depth, threads=8, batch_genes=1, fetch=None, check=None
         src.close()
 
 
+def _no_export_threads():
+    import threading
+    return [t.name for t in threading.enumerate() if t.name.startswith("seq-")] == []
+
+
 @pytest.fixture()
 def fetch_batches(seq_client):
-    saved = settings_mod.settings.SEQUENCES_FETCH_BATCHES
+    s = settings_mod.settings
+    saved = s.SEQUENCES_FETCH_BATCHES
     yield
-    settings_mod.settings.SEQUENCES_FETCH_BATCHES = saved
+    s.SEQUENCES_FETCH_BATCHES = saved
 
 
-def test_the_result_does_not_depend_on_how_many_batches_are_fetched_at_once(
+def test_the_result_does_not_depend_on_how_many_batches_are_kept_ahead(
         seq_client, fetch_batches, tmp_path):
     outputs = {}
     for depth in (1, 2, 4):
         result, out = _export(tmp_path, depth=depth)
-        assert result.n_genes >= 3                      # several batches, so they can overlap
-        outputs[depth] = ((out / "result.fa").read_bytes(), result.n_sequences)
+        assert result.n_genes >= 4                      # several batches, so they can overlap
+        outputs[depth] = ((out / "result.fa").read_bytes(),
+                          (out / "manifest.tsv").read_text().splitlines()[-result.n_genes:])
     assert outputs[2] == outputs[1] and outputs[4] == outputs[1]
+    assert _no_export_threads()
 
 
-def test_batches_are_fetched_together_each_with_its_share_of_the_threads(
+def test_windows_arriving_out_of_order_are_still_written_in_request_order(
         seq_client, fetch_batches, tmp_path, monkeypatch):
     import threading
 
-    from services import seq_export as se
+    from helpers.ncbi_eutils import NcbiEutilsClient
 
-    real, lock = se._fetch_windows, threading.Lock()
-    state = {"now": 0, "max": 0, "threads": set()}
+    _, out = _export(tmp_path, depth=3, name="plain")
+    plain = (out / "result.fa").read_bytes()
 
-    def slow(windows, deadline, client, threads, check):
+    real, lock, n = NcbiEutilsClient.fetch_window, threading.Lock(), [0]
+
+    def late_first(self, window, **kw):
         with lock:
+            n[0] += 1
+            mine = n[0]
+        time.sleep(max(0.0, 0.25 - 0.04 * mine))         # the first requests answer last
+        return real(self, window, **kw)
+
+    monkeypatch.setattr(NcbiEutilsClient, "fetch_window", late_first)
+    _, out = _export(tmp_path, depth=3, name="shuffled")
+    assert (out / "result.fa").read_bytes() == plain and n[0] >= 4
+
+
+def test_batches_are_queued_ahead_but_only_as_far_as_the_setting_allows(
+        seq_client, fetch_batches, tmp_path, monkeypatch):
+    import threading
+
+    from helpers.ncbi_eutils import NcbiEutilsClient
+    from services import seq_export as se
+    from tests.test_sequences_api import fake_gffread
+
+    lock = threading.Lock()
+    state = {"fetched": 0, "written": 0, "ahead": 0, "together": 0, "now": 0}
+    real = NcbiEutilsClient.fetch_window
+
+    def counted(self, window, **kw):
+        with lock:
+            state["fetched"] += 1
             state["now"] += 1
-            state["max"] = max(state["max"], state["now"])
-            state["threads"].add(threads)
-        time.sleep(0.15)
+            state["together"] = max(state["together"], state["now"])
+            state["ahead"] = max(state["ahead"], state["fetched"] - state["written"])
+        time.sleep(0.05)
         try:
-            return real(windows, deadline, client, threads, check)
+            return real(self, window, **kw)
         finally:
             with lock:
                 state["now"] -= 1
 
-    monkeypatch.setattr(se, "_fetch_windows", slow)
-    for depth, expected_threads in ((1, 8), (2, 4)):
-        state.update(now=0, max=0, threads=set())
-        _export(tmp_path, depth=depth, threads=8)
-        assert state["max"] == depth and state["threads"] == {expected_threads}, depth
+    def slow_gffread(**kw):
+        time.sleep(0.1)                                   # writing is slower than fetching
+        fake_gffread(**kw)
+        with lock:
+            state["written"] += 1
+
+    monkeypatch.setattr(NcbiEutilsClient, "fetch_window", counted)
+    monkeypatch.setattr(se, "run_gffread", slow_gffread)
+    ahead = {}
+    for depth in (1, 3):
+        state.update(fetched=0, written=0, ahead=0, together=0, now=0)
+        result, _ = _export(tmp_path, depth=depth)
+        ahead[depth] = (state["ahead"], state["together"])
+        assert state["fetched"] == result.n_genes
+    # the batch being written plus the setting's batches ahead, never more
+    assert ahead[1][0] <= 2 and ahead[1][0] < ahead[3][0] <= 4
+    assert ahead[3][1] >= 2                               # requests of several batches overlap
 
 
-def test_a_failed_fetch_ends_the_export_and_leaves_no_partial_files(
+def test_a_refused_key_ends_the_export_and_leaves_no_files_or_threads(
         seq_client, fetch_batches, tmp_path, monkeypatch):
-    from services import seq_export as se
+    from helpers.ncbi_eutils import NcbiError, NcbiEutilsClient
     from services.seq_resolve import SeqError
 
-    real, calls = se._fetch_windows, []
+    real, calls = NcbiEutilsClient.fetch_window, []
 
-    def failing(windows, deadline, client, threads, check):
+    def refusing(self, window, **kw):
         calls.append(1)
         if len(calls) == 2:
-            raise SeqError("ncbi_unavailable", "NCBI refused the key", status=503)
-        return real(windows, deadline, client, threads, check)
+            raise NcbiError("ncbi_api_key_rejected", "key refused", status=401)
+        return real(self, window, **kw)
 
-    monkeypatch.setattr(se, "_fetch_windows", failing)
-    with pytest.raises(SeqError, match="refused"):
-        _export(tmp_path, depth=2)
-    assert sorted(p.name for p in (tmp_path / "out-2").iterdir()) == []
+    monkeypatch.setattr(NcbiEutilsClient, "fetch_window", refusing)
+    with pytest.raises(SeqError) as exc:
+        _export(tmp_path, depth=3)
+    assert exc.value.code == "ncbi_unavailable"
+    assert list((tmp_path / "out-3").iterdir()) == [] and _no_export_threads()
 
 
-def test_a_cancel_between_fetches_stops_the_export(seq_client, fetch_batches, tmp_path):
+def test_a_cancel_stops_the_export_and_leaves_no_files_or_threads(
+        seq_client, fetch_batches, tmp_path):
     class Cancelled(Exception):
         pass
 
@@ -299,5 +348,23 @@ def test_a_cancel_between_fetches_stops_the_export(seq_client, fetch_batches, tm
             raise Cancelled()
 
     with pytest.raises(Cancelled):
-        _export(tmp_path, depth=2, check=check)
-    assert sorted(p.name for p in (tmp_path / "out-2").iterdir()) == []
+        _export(tmp_path, depth=3, check=check)
+    assert list((tmp_path / "out-3").iterdir()) == [] and _no_export_threads()
+
+
+def test_a_file_that_cannot_be_opened_is_reported_as_it_is_and_cleaned_up(
+        seq_client, fetch_batches, tmp_path, monkeypatch):
+    import builtins
+
+    real_open = builtins.open
+
+    def failing_open(file, *a, **kw):
+        if str(file).endswith("manifest.tsv.part"):
+            raise OSError(28, "No space left on device")
+        return real_open(file, *a, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(builtins, "open", failing_open)
+        with pytest.raises(OSError, match="No space"):
+            _export(tmp_path, depth=3)
+    assert list((tmp_path / "out-3").iterdir()) == [] and _no_export_threads()
