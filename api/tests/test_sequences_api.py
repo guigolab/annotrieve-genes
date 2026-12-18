@@ -360,6 +360,21 @@ def test_the_file_is_removed_after_the_first_complete_download(seq_client):
     assert client.get(f"/downloads/{r.id}/fasta").status_code == 404
 
 
+def test_a_new_download_request_clears_the_expired_ones_without_the_route_doing_it(seq_client):
+    import settings as settings_mod
+    client, _ = seq_client
+    first = dl(client, TP53)
+    assert client.get(f"/downloads/{first.id}").status_code == 200
+    settings_mod.settings.DOWNLOAD_KEEP_AFTER_FETCH_S = 0
+    try:
+        time.sleep(0.01)
+        assert estimate(client, TP53).status_code == 200                   # a dry run needs no purge
+        assert dl(client, _variant(1)).status_code == 200                  # admit() purges the old one
+    finally:
+        settings_mod.settings.DOWNLOAD_KEEP_AFTER_FETCH_S = 600
+    assert client.get(f"/downloads/{first.id}").status_code == 404
+
+
 def test_an_unfetched_download_waits_longer_and_a_half_read_one_is_not_counted(seq_client):
     import settings as settings_mod
     from services.seq_results import purge_expired, read_status
@@ -757,6 +772,30 @@ def test_the_quota_window_is_rolling_24_hours(seq_client, limits):
     assert client.get("/downloads/quota").json()["used"] == 0
     assert dl(client, _variant(0)).status_code == 200
     assert client.post("/downloads", json=_variant(1)).status_code == 429
+
+
+def test_old_quota_and_runner_time_files_are_deleted_but_live_ones_stay(seq_client, limits):
+    import json
+    import os
+    from services.seq_results import purge_expired, results_root
+    client, _ = seq_client
+    now = time.time()
+    old = now - 25 * 3600
+    q, u = results_root() / ".quota", results_root() / ".usage"
+    q.mkdir(exist_ok=True)
+    u.mkdir(exist_ok=True)
+    files = {
+        q / "old.json": [old - 10], q / "recent.json": [now - 10],
+        q / "odd.json": [now - 10],                     # old file date, but a time in the window
+        u / "old.json": [[old - 10, 3.0]], u / "recent.json": [[now - 10, 3.0]],
+    }
+    for f, content in files.items():
+        f.write_text(json.dumps(content))
+    for f in (q / "old.json", q / "odd.json", u / "old.json"):
+        os.utime(f, (old, old))
+    purge_expired()
+    assert sorted(f.name for f in q.iterdir()) == ["odd.json", "recent.json"]
+    assert sorted(f.name for f in u.iterdir()) == ["recent.json"]
 
 
 def test_downloads_waiting_or_running_per_ip_are_capped(seq_client, limits):

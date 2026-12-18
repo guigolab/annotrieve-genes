@@ -202,10 +202,27 @@ def purge_expired() -> int:
         if old:
             shutil.rmtree(d, ignore_errors=True)
             removed += 1
+    _drop_old_ledgers(now)
     _drop_unused_keys()
     if removed:
         forget_snapshot()
     return removed
+
+
+def _drop_old_ledgers(now: float) -> None:
+    """Delete the per-client quota and runner-time files (one per IP, for ever) that were not
+    written for 24 h and hold no time inside their window."""
+    for name, window in ((".quota", DAY_S), (".usage", float(settings.DOWNLOADS_FAIR_WINDOW_S))):
+        for f in (results_root() / name).glob("*.json"):
+            try:
+                if now - f.stat().st_mtime <= DAY_S:
+                    continue
+                raw = json.loads(f.read_text())
+                if any(now - (e[0] if isinstance(e, list) else e) < window for e in raw):
+                    continue
+                f.unlink()      # shortcut: a write racing this unlink can lose one entry; harmless
+            except (OSError, ValueError, TypeError, IndexError):
+                pass
 
 
 def _drop_unused_keys() -> None:

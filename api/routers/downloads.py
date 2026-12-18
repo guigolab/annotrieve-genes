@@ -42,7 +42,6 @@ from services.seq_results import (
     enqueue,
     fasta_path,
     mark_downloaded,
-    purge_expired,
     quota_status,
     queue_position,
     read_status,
@@ -360,7 +359,6 @@ def create_download(body: DownloadBody, request: Request,
     src = _open_source(req)
     try:
         rid = req.result_id(src.data_version)
-        purge_expired()
         status = read_status(rid)
         if dry_run:
             counted = _count(src, req, dry_run=True)
