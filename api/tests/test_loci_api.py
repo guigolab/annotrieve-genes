@@ -130,7 +130,8 @@ def test_dry_run_counts_the_loci_inside_the_scope(loci_client) -> None:
     assert one["n_annotations"] == 1 and 1 <= one["n_loci_upper_bound"] < 7
     assert dry(exclude_taxids="9606")["n_loci_upper_bound"] == 0
     assert dry(alias="off")["n_loci_upper_bound"] == 5                       # alias-only genes are not read
-    assert "n_loci_upper_bound" not in client.get("/loci", params={"names": "tp53", "annotation_ids": ids[1]}).json()
+    page = client.get("/loci", params={"names": "tp53", "annotation_ids": ids[1]}).json()
+    assert page["n_loci_upper_bound"] == one["n_loci_upper_bound"]               # JSON pages count it too
 
 
 def test_dry_run_gives_none_when_counting_would_read_too_much(loci_client, monkeypatch) -> None:
