@@ -412,6 +412,7 @@ def create_download(body: DownloadBody, request: Request,
             moved = _use_own_key(request, rid, key) if key else None
             return moved or _reply(request, rid, status, 202)
 
+        _refuse_when_ncbi_is_down()                    # before the counting work a retry would repeat
         counted = _count(src, req)
         if not counted.complete:
             raise HTTPException(status_code=413, detail=error_detail(
@@ -442,7 +443,6 @@ def create_download(body: DownloadBody, request: Request,
                     max_sequences=limit))
             size = max(size, n_seq)
 
-        _refuse_when_ncbi_is_down()
         owner = owner_key(client_ip(request))
         lane = USER_KEY if key else SERVER
         if key:

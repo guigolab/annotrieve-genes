@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
 import threading
 import time
@@ -18,9 +19,15 @@ from pathlib import Path
 
 from settings import settings
 
+logger = logging.getLogger(__name__)
+
 DOWN_AFTER_FAILED_PROBES = 2
 TRAFFIC_FAILS = 10                 # failed windows in a row ...
 TRAFFIC_ACCESSIONS = 3             # ... on at least this many different accessions
+STALE_FAILS_AFTER_TTLS = 3         # a failed probe older than this many TTLs is not "in a row" with a new one
+# Not NCBI being away: it limits us, or refuses the service's own key (a fault of ours, and keys
+# users bring still work).
+NOT_AN_OUTAGE = ("rate_limited", "api_key_rejected")
 OUTAGE_REASONS = ("timeout", "connection", "server_error", "bad_response")
 
 _lock = threading.Lock()
@@ -62,8 +69,11 @@ def public(state: dict | None) -> dict:
 
 def _after_probe(old: dict | None, reason: str | None, now: float) -> dict:
     old = old or {}
-    fails = 0 if reason in (None, "rate_limited") else int(old.get("fails") or 0) + 1
-    status = ("ok" if reason is None else "degraded" if reason == "rate_limited"
+    checked = float(old.get("checked_at") or 0)
+    fresh = checked <= 0 or now - checked < STALE_FAILS_AFTER_TTLS * float(settings.NCBI_STATUS_TTL_S)
+    before = int(old.get("fails") or 0) if fresh else 0       # checked_at 0: window traffic asked for this probe
+    fails = 0 if reason is None or reason in NOT_AN_OUTAGE else before + 1
+    status = ("ok" if reason is None else "degraded" if reason in NOT_AN_OUTAGE
               else "down" if fails >= DOWN_AFTER_FAILED_PROBES else "degraded")
     # "since" = start of the current good or bad period (ok vs degraded/down), not of each label.
     same_side = (old.get("status") == "ok") == (status == "ok")
@@ -92,7 +102,11 @@ def current(probe: Callable[[], str | None]) -> dict:
             state = _read(path)                           # it may have refreshed it just now
             if state and time.time() - float(state.get("checked_at") or 0) < ttl:
                 return public(state)
-            reason = probe()
+            try:
+                reason = probe()
+            except Exception:                             # a bug in the probe must not break the routes that read the status
+                logger.exception("NCBI status probe failed")
+                reason = "connection"
             state = _after_probe(state, reason, time.time())
             _write(path, state)
     except OSError:

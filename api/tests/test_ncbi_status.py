@@ -132,3 +132,81 @@ def test_new_downloads_are_refused_while_ncbi_is_down_but_stored_ones_and_search
     on["now"] = 200
     clock["t"] += 31
     assert client.post("/downloads", json=dict(TP53, action="transcript")).status_code in (200, 202)
+
+
+def _clock(monkeypatch, t):
+    clock = {"t": t}
+    monkeypatch.setattr("helpers.ncbi_status.time.time", lambda: clock["t"])
+    return clock
+
+
+def test_a_rejected_service_key_is_degraded_never_down(on, monkeypatch):
+    from routers.ncbi import current_status
+    clock = _clock(monkeypatch, time.time())
+    from helpers.ncbi_eutils import get_ncbi_client
+    monkeypatch.setattr(get_ncbi_client(), "probe", lambda: "api_key_rejected")
+    for _ in range(4):
+        clock["t"] += 31
+        st = current_status()
+        assert (st["status"], st["reason"]) == ("degraded", "api_key_rejected")
+
+
+def test_one_failed_probe_after_a_long_quiet_time_is_not_down(on, monkeypatch):
+    from routers.ncbi import current_status
+    clock = _clock(monkeypatch, time.time())
+    on["now"] = 503
+    clock["t"] += 31
+    assert current_status()["status"] == "degraded"          # fails=1
+    on["now"] = 200
+    clock["t"] += 3 * 3600                                    # nobody asked for three hours
+    on["now"] = 503
+    assert current_status()["status"] == "degraded"           # a blip, not "two in a row"
+    clock["t"] += 31
+    assert current_status()["status"] == "down"               # a second one in a row is
+
+
+def test_a_probe_that_crashes_does_not_break_the_status(on, monkeypatch):
+    from helpers.ncbi_eutils import get_ncbi_client
+    from routers.ncbi import current_status
+    monkeypatch.setattr(get_ncbi_client(), "probe", lambda: 1 / 0)
+    st = current_status()
+    assert st["status"] == "degraded" and st["reason"] == "connection"
+
+
+def test_the_probe_does_not_wait_for_a_request_slot(on):
+    from helpers.ncbi_eutils import get_ncbi_client
+    client = get_ncbi_client()
+    client._bucket.penalize(30)                               # NCBI said 429 a moment ago
+    t = time.time()
+    assert client.probe() is None
+    assert time.time() - t < 2
+
+
+def test_only_real_requests_count_as_traffic(on, monkeypatch):
+    from helpers.ncbi_eutils import get_ncbi_client
+    from helpers.windows import GenomicWindow
+    seen = []
+    monkeypatch.setattr(ncbi_status, "note_window", lambda acc, reason: None)
+    monkeypatch.setattr("helpers.ncbi_eutils.note_window", lambda acc, reason: seen.append((acc, reason)))
+    reset_ncbi_client(NcbiEutilsClient(rate_per_sec=1000, cache_mb=8, transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, text=">x\nACGT\n"))))
+    c = get_ncbi_client()
+    w = GenomicWindow("NC_1", 1, 4)
+    c.fetch_window(w); c.fetch_window(w)                      # the second one is a cache hit
+    assert seen == [("NC_1", None)]
+
+
+def test_a_down_ncbi_is_refused_before_any_counting_work(seq_client, limits, on, monkeypatch):
+    client, _ = seq_client
+    clock = _clock(monkeypatch, time.time())
+    on["now"] = 503
+    for _ in range(2):
+        clock["t"] += 31
+        client.get("/ncbi/status")
+    import routers.downloads as dls
+
+    def boom(*a, **k):
+        raise AssertionError("counted before refusing")
+    monkeypatch.setattr(dls, "_count", boom)
+    r = client.post("/downloads", json=dict(TP53, action="protein"))
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "ncbi_unavailable"

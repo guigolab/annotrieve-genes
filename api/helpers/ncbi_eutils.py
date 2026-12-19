@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import httpx
 
+from helpers.ncbi_status import note_window, reason_of
 from helpers.windows import GenomicWindow
 from settings import settings
 
@@ -446,8 +447,8 @@ class NcbiEutilsClient:
     def probe(self) -> str | None:
         """One 1 bp efetch with a short timeout and no retry. None: NCBI answered; else why not
         (``timeout``, ``connection``, ``server_error``, ``rate_limited``, ``api_key_rejected``,
-        ``bad_response``)."""
-        self._bucket.acquire()
+        ``bad_response``). Takes no slot of the request budget (one request per 30 s), so it never
+        waits behind running downloads or a 429 penalty."""
         try:
             r = self._client.post(EUTILS_EFETCH, data=self._params("NC_000017.11", 1, 1),
                                   timeout=httpx.Timeout(6.0, connect=3.0))
@@ -526,7 +527,12 @@ class NcbiEutilsClient:
 
         params = self._params(accession, window.start, window.stop)
 
-        text = self._request_with_retries(params, accession=accession)
+        try:
+            text = self._request_with_retries(params, accession=accession)
+        except NcbiError as exc:
+            note_window(accession, reason_of(exc))
+            raise
+        note_window(accession, None)                  # only real requests count, never cache hits
         sequence = _parse_fasta_body(text)
         if len(sequence) != expected and not allow_truncation:
             raise NcbiError(
