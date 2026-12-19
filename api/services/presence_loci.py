@@ -134,8 +134,28 @@ def decode_cursor(q: LociQuery, cursor: str | None) -> tuple[int, int] | None:
     return ord_, n
 
 
-def estimate(pres: sqlite3.Connection, loci: sqlite3.Connection, q: LociQuery) -> dict:
-    """``n_annotations`` (exact, from the postings) and ``n_loci_upper_bound`` (unscoped)."""
+SCAN_BUDGET_ROWS = 200_000        # locus rows a dry run may read to count the loci inside the scope
+
+
+def _loci_in_scope(loci: sqlite3.Connection, q: LociQuery, ids: list[int], total: int) -> int | None:
+    """Locus rows of ``ids`` in the query's scope (an upper bound: a gene with two names counts
+    twice), or None when reading them would pass SCAN_BUDGET_ROWS."""
+    if total > SCAN_BUDGET_ROWS:
+        return None
+    n = 0
+    for chunk in _chunks(ids):
+        ph = ",".join("?" for _ in chunk)
+        for ord_, via in loci.execute(f"SELECT ord, via FROM locus WHERE name_id IN ({ph})", chunk):
+            if ord_ in q.scope and not (via == 1 and q.mode == "off"):
+                n += 1
+    return n
+
+
+def estimate(pres: sqlite3.Connection, loci: sqlite3.Connection, q: LociQuery, *,
+             in_scope: bool = False) -> dict:
+    """``n_annotations`` (exact, from the postings) and ``n_loci_upper_bound``: the stored count
+    of every gene row of the names, or with ``in_scope`` the rows inside the query's scope (None
+    when that is too many rows to read)."""
     ids = sorted({i for term in q.name_ids for i in term})
     mask = 0
     for chunk in _chunks(ids):
@@ -152,7 +172,10 @@ def estimate(pres: sqlite3.Connection, loci: sqlite3.Connection, q: LociQuery) -
         bound += loci.execute(
             f"SELECT COALESCE(SUM(n_loci), 0) FROM name_loci WHERE name_id IN ({ph})", chunk
         ).fetchone()[0]
-    return {"n_annotations": (mask & scope).bit_count(), "n_loci_upper_bound": int(bound)}
+    if in_scope and (q.scoped or q.mode == "off"):
+        bound = _loci_in_scope(loci, q, ids, int(bound))
+    return {"n_annotations": (mask & scope).bit_count(),
+            "n_loci_upper_bound": None if bound is None else int(bound)}
 
 
 def gff_url(annotation_id: str, seqid: str, start: int, end: int, flank: int) -> str:

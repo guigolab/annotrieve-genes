@@ -89,7 +89,8 @@ def test_tsv_ndjson_streams_with_trailer(loci_client) -> None:
     tsv = client.get("/loci", params={"names": "tp53", "format": "tsv", "alias": "off"})
     lines = tsv.text.splitlines()
     assert lines[0].startswith("#format=tsv data_version=") and lines[1].startswith("#query names=tp53")
-    assert lines[2].split("\t")[0] == "annotation_id" and lines[-1] == "#end rows=5 complete=true"
+    assert lines[2].startswith("#note Name match, not orthology")
+    assert lines[3].split("\t")[0] == "annotation_id" and lines[-1] == "#end rows=5 complete=true"
     assert len([ln for ln in lines if not ln.startswith("#") and not ln.startswith("annotation_id")]) == 5
     bad = client.get("/loci", params={"names": "tp53", "format": "bed"})
     assert bad.status_code == 422
@@ -97,6 +98,47 @@ def test_tsv_ndjson_streams_with_trailer(loci_client) -> None:
     assert len(nd) == 8 and '"end"' in nd[-1] and '"complete": true' in nd[-1]
     cut = client.get("/loci", params={"names": "tp53", "format": "tsv", "limit": 2}).text.splitlines()
     assert cut[-1] == "#end rows=2 complete=false"
+
+
+def test_exports_name_their_file(loci_client) -> None:
+    client, _ = loci_client
+    tsv = client.get("/loci", params={"names": "tp53", "format": "tsv"})
+    assert tsv.headers["content-disposition"] == 'attachment; filename="annotrieve-loci.tsv"'
+    nd = client.post("/loci", json={"names": ["tp53"], "format": "ndjson"})
+    assert nd.headers["content-disposition"] == 'attachment; filename="annotrieve-loci.ndjson"'
+    assert "content-disposition" not in client.get("/loci", params={"names": "tp53"}).headers
+    hits = client.get("/hits", params={"names": "tp53", "format": "tsv"})
+    assert hits.headers["content-disposition"] == 'attachment; filename="annotrieve-hits.tsv"'
+
+
+def test_tsv_header_records_the_restrictions(loci_client) -> None:
+    client, _ = loci_client
+    ids = [r["annotation_id"] for r in client.get("/loci", params={"names": "tp53", "alias": "off"}).json()["rows"]]
+    whole = client.get("/loci", params={"names": "tp53", "format": "tsv"}).text.splitlines()[1]
+    assert "sources=all annotation_ids=all" in whole
+    cut = client.get("/loci", params={"names": "tp53", "format": "tsv", "sources": "Ensembl",
+                                      "annotation_ids": ",".join(ids[:2])}).text.splitlines()[1]
+    assert "annotation_ids=2" in cut and "sources=Ensembl" in cut
+
+
+def test_dry_run_counts_the_loci_inside_the_scope(loci_client) -> None:
+    client, _ = loci_client
+    ids = [r["annotation_id"] for r in client.get("/loci", params={"names": "tp53", "alias": "off"}).json()["rows"]]
+    dry = lambda **p: client.get("/loci", params={"names": "tp53", "dry_run": "true", **p}).json()
+    assert dry()["n_loci_upper_bound"] == 7                                  # whole scope: the stored count
+    one = dry(annotation_ids=ids[1])
+    assert one["n_annotations"] == 1 and 1 <= one["n_loci_upper_bound"] < 7
+    assert dry(exclude_taxids="9606")["n_loci_upper_bound"] == 0
+    assert dry(alias="off")["n_loci_upper_bound"] == 5                       # alias-only genes are not read
+    assert "n_loci_upper_bound" not in client.get("/loci", params={"names": "tp53", "annotation_ids": ids[1]}).json()
+
+
+def test_dry_run_gives_none_when_counting_would_read_too_much(loci_client, monkeypatch) -> None:
+    client, _ = loci_client
+    from services import presence_loci
+    monkeypatch.setattr(presence_loci, "SCAN_BUDGET_ROWS", 3)
+    dry = client.get("/loci", params={"names": "tp53", "dry_run": "true", "exclude_taxids": "9606"}).json()
+    assert dry["n_loci_upper_bound"] is None and dry["n_annotations"] == 0
 
 
 def test_scope_filters_and_errors(loci_client) -> None:
@@ -338,4 +380,4 @@ def test_loci_tsv_provenance_is_one_line_whatever_the_names(tmp_path) -> None:
 
     q = LociQuery("suggest", False, 0, [], [], [], [], [{"input": "a\nb\tc"}], [], set(), "v1")
     lines = _provenance(q, "tsv")
-    assert len(lines) == 2 and all("\n" not in line and "\t" not in line for line in lines)
+    assert len(lines) == 3 and all("\n" not in line and "\t" not in line for line in lines)

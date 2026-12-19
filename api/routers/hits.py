@@ -82,7 +82,8 @@ def _run(*, names, terms=None, include_taxids, exclude_taxids, alias, sources, m
         body = GuardedBody(body, on_stream_end)
     return StreamingResponse(
         body, media_type="text/tab-separated-values; charset=utf-8",
-        headers={"X-Data-Version": str(head["data_version"])})
+        headers={"X-Data-Version": str(head["data_version"]),
+                 "Content-Disposition": 'attachment; filename="annotrieve-hits.tsv"'})
 
 
 def _gated(**kwargs):

@@ -68,7 +68,7 @@ Paths below are relative to the base URL.
 | `exclude_taxids` | Optional; drop annotations whose lineage includes any listed taxid. Cap **50**.                                         |
 
 
-`sources` (Ensembl, GenBank, RefSeq; comma-separated) counts only those annotations. To size a large `/loci` export before running it, use `dry_run` on `/loci` (`n_loci_upper_bound`). More than **500** distinct names → `422 prefix_too_broad`. No pagination (bounded by that expand cap). Results ordered by `n_annotations` desc, then `name`. Categories (first-match-wins): `pseudogene`, `numbered`, `homeolog`, `predicted`, `exact`, `other`.
+`sources` (Ensembl, GenBank, RefSeq; comma-separated) counts only those annotations. To size a large `/loci` export before running it, use `dry_run` on `/loci` (`n_loci_upper_bound`: gene rows of the names inside your scope, `null` when counting them would read more than 200,000 rows; JSON pages leave it out when the query has a scope). `tsv` and `ndjson` exports come with a `Content-Disposition` file name, and the tsv header lists the sources and the number of annotation ids used, plus the name-match caveat. More than **500** distinct names → `422 prefix_too_broad`. No pagination (bounded by that expand cap). Results ordered by `n_annotations` desc, then `name`. Categories (first-match-wins): `pseudogene`, `numbered`, `homeolog`, `predicted`, `exact`, `other`.
 
 ```http
 GET /names?prefix=seleno&include_taxids=7742

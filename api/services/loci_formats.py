@@ -5,6 +5,7 @@ import json
 import time
 from collections.abc import Iterable, Iterator
 
+from services.presence_hits import SOURCE_LABELS
 from services.presence_loci import LociQuery
 
 TSV_COLUMNS = [
@@ -21,12 +22,19 @@ def _cell(v) -> str:
     return str(v).replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
 
+CAVEAT = ("Name match, not orthology: gene symbols and aliases written in GFF files. "
+          "Not found never means absent.")
+
+
 def _provenance(q: LociQuery, fmt: str) -> list[str]:
     return [
         f"#format={fmt} data_version={q.data_version} generated={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
         f"#query names={_cell(','.join(t['input'] for t in q.terms))} alias={q.mode} "
         f"include_taxids={','.join(map(str, q.include))} exclude_taxids={','.join(map(str, q.exclude))} "
-        f"case_sensitive={str(q.case_sensitive).lower()} flank_bp={q.flank_bp}",
+        f"case_sensitive={str(q.case_sensitive).lower()} flank_bp={q.flank_bp} "
+        f"sources={','.join(SOURCE_LABELS[c] for c in q.sources) or 'all'} annotation_ids="
+        f"{len(q.annotation_ids) if q.annotation_ids else 'all'}",
+        f"#note {CAVEAT}",
     ]
 
 

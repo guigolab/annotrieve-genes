@@ -84,7 +84,7 @@ def _run(names, *, terms=None, include_taxids, exclude_taxids, alias, annotation
                         include_taxids=include_taxids, exclude_taxids=exclude_taxids, alias=alias,
                         annotation_ids=annotation_ids, sources=sources, case_sensitive=case_sensitive,
                         flank_bp=flank_bp, max_names=max_names)
-        est = estimate(pres, loci, q)
+        est = estimate(pres, loci, q, in_scope=dry_run)
         info = annotation_info(reader)
         base = {"terms": [term_echo(t) for t in q.terms], "alias": q.mode, "include_taxids": q.include,
                 "exclude_taxids": q.exclude,
@@ -92,6 +92,8 @@ def _run(names, *, terms=None, include_taxids, exclude_taxids, alias, annotation
         if dry_run:
             return base
         if fmt == "json":
+            if q.scoped:                  # the stored count ignores the scope; only a dry run counts it
+                base.pop("n_loci_upper_bound")
             page = clamp_limit(limit if limit is not None else 100)
             after = decode_cursor(q, cursor)
             rows = []
@@ -124,8 +126,10 @@ def _run(names, *, terms=None, include_taxids, exclude_taxids, alias, annotation
         body = GuardedBody(writer(q, rows_iter, cap), cleanup)
 
         handed_off = True
-        return StreamingResponse(body, media_type=_MEDIA[fmt],
-                                 headers={"X-Accel-Buffering": "no", "X-Data-Version": data_version})
+        return StreamingResponse(
+            body, media_type=_MEDIA[fmt],
+            headers={"X-Accel-Buffering": "no", "X-Data-Version": data_version,
+                     "Content-Disposition": f'attachment; filename="annotrieve-loci.{fmt}"'})
     finally:
         if not handed_off:
             for conn in (pres, loci):
