@@ -134,7 +134,7 @@ def decode_cursor(q: LociQuery, cursor: str | None) -> tuple[int, int] | None:
     return ord_, n
 
 
-SCAN_BUDGET_ROWS = 200_000        # locus rows a dry run may read to count the loci inside the scope
+SCAN_BUDGET_ROWS = 500_000        # locus rows a dry run may read to count the loci inside the scope
 
 
 _COUNT_CACHE: "OrderedDict[str, int]" = OrderedDict()   # query key -> loci in scope (key has the data version)
