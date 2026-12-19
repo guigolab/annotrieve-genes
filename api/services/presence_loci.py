@@ -137,17 +137,37 @@ def decode_cursor(q: LociQuery, cursor: str | None) -> tuple[int, int] | None:
 SCAN_BUDGET_ROWS = 200_000        # locus rows a dry run may read to count the loci inside the scope
 
 
-def _loci_in_scope(loci: sqlite3.Connection, q: LociQuery, ids: list[int], total: int) -> int | None:
-    """Locus rows of ``ids`` in the query's scope (an upper bound: a gene with two names counts
-    twice), or None when reading them would pass SCAN_BUDGET_ROWS."""
-    if total > SCAN_BUDGET_ROWS:
-        return None
+_COUNT_CACHE: "OrderedDict[str, int]" = OrderedDict()   # query key -> loci in scope (key has the data version)
+_COUNT_LOCK = threading.Lock()
+COUNT_CACHE_ENTRIES = 512           # a few bytes each
+
+
+def _scan_in_scope(loci: sqlite3.Connection, q: LociQuery, ids: list[int]) -> int:
     n = 0
     for chunk in _chunks(ids):
         ph = ",".join("?" for _ in chunk)
         for ord_, via in loci.execute(f"SELECT ord, via FROM locus WHERE name_id IN ({ph})", chunk):
             if ord_ in q.scope and not (via == 1 and q.mode == "off"):
                 n += 1
+    return n
+
+
+def _loci_in_scope(loci: sqlite3.Connection, q: LociQuery, ids: list[int], total: int) -> int | None:
+    """Locus rows of ``ids`` in the query's scope (an upper bound: a gene with two names counts
+    twice), or None when reading them would pass SCAN_BUDGET_ROWS. Kept by query key, so the
+    pages of one JSON listing read the rows once."""
+    if total > SCAN_BUDGET_ROWS:
+        return None
+    with _COUNT_LOCK:
+        hit = _COUNT_CACHE.get(q.key)
+        if hit is not None:
+            _COUNT_CACHE.move_to_end(q.key)
+            return hit
+    n = _scan_in_scope(loci, q, ids)
+    with _COUNT_LOCK:
+        _COUNT_CACHE[q.key] = n
+        while len(_COUNT_CACHE) > COUNT_CACHE_ENTRIES:
+            _COUNT_CACHE.popitem(last=False)
     return n
 
 

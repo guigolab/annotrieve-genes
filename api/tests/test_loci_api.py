@@ -1,6 +1,7 @@
 """/loci over a real sidecar-built presence + loci index."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -95,7 +96,10 @@ def test_tsv_ndjson_streams_with_trailer(loci_client) -> None:
     bad = client.get("/loci", params={"names": "tp53", "format": "bed"})
     assert bad.status_code == 422
     nd = client.get("/loci", params={"names": "tp53", "format": "ndjson"}).text.splitlines()
-    assert len(nd) == 8 and '"end"' in nd[-1] and '"complete": true' in nd[-1]
+    assert len(nd) == 9 and '"end"' in nd[-1] and '"complete": true' in nd[-1]
+    head = json.loads(nd[0])["header"]
+    assert head["query"]["names"] == ["tp53"] and head["query"]["annotation_ids"] == "all"
+    assert head["note"].startswith("Name match, not orthology") and head["data_version"]
     cut = client.get("/loci", params={"names": "tp53", "format": "tsv", "limit": 2}).text.splitlines()
     assert cut[-1] == "#end rows=2 complete=false"
 
@@ -134,6 +138,21 @@ def test_dry_run_counts_the_loci_inside_the_scope(loci_client) -> None:
     assert page["n_loci_upper_bound"] == one["n_loci_upper_bound"]               # JSON pages count it too
 
 
+def test_the_pages_of_one_listing_count_the_scope_once(loci_client, monkeypatch) -> None:
+    client, _ = loci_client
+    from services import presence_loci
+    calls = []
+    real = presence_loci._scan_in_scope
+    monkeypatch.setattr(presence_loci, "_scan_in_scope", lambda *a: calls.append(1) or real(*a))
+    presence_loci._COUNT_CACHE.clear()
+    params = {"names": "tp53", "include_taxids": "9606", "limit": 1}
+    first = client.get("/loci", params=params).json()
+    second = client.get("/loci", params={**params, "cursor": first["next_cursor"]}).json()
+    assert len(calls) == 1 and first["n_loci_upper_bound"] == second["n_loci_upper_bound"]
+    client.get("/loci", params={**params, "include_taxids": "10090"})
+    assert len(calls) == 2                                       # another scope is counted again
+
+
 def test_dry_run_gives_none_when_counting_would_read_too_much(loci_client, monkeypatch) -> None:
     client, _ = loci_client
     from services import presence_loci
@@ -154,7 +173,7 @@ def test_scope_filters_and_errors(loci_client) -> None:
     assert client.get("/loci", params={"names": "tp53", "flank_bp": -1}).status_code == 422
     assert client.get("/loci", params={"names": "tp53", "alias": "x"}).status_code == 422
     post = client.post("/loci", json={"names": ["tp53"], "alias": "off", "format": "ndjson"})
-    assert post.status_code == 200 and post.text.count("\n") == 6
+    assert post.status_code == 200 and post.text.count("\n") == 7
 
 
 def test_case_sensitive_uses_the_primary_name_spelling(loci_client) -> None:

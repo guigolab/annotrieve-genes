@@ -38,6 +38,19 @@ def _provenance(q: LociQuery, fmt: str) -> list[str]:
     ]
 
 
+def _header_json(q: LociQuery) -> str:
+    """First line of the ndjson export: what the tsv header says, as one object."""
+    return json.dumps({"header": {
+        "format": "ndjson", "data_version": q.data_version,
+        "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "query": {"names": [t["input"] for t in q.terms], "alias": q.mode,
+                  "include_taxids": q.include, "exclude_taxids": q.exclude,
+                  "case_sensitive": q.case_sensitive, "flank_bp": q.flank_bp,
+                  "sources": [SOURCE_LABELS[c] for c in q.sources] or "all",
+                  "annotation_ids": len(q.annotation_ids) if q.annotation_ids else "all"},
+        "note": CAVEAT}}, ensure_ascii=False) + "\n"
+
+
 def _limited(rows: Iterable[dict], limit: int, state: dict) -> Iterator[dict]:
     for row in rows:
         if state["rows"] >= limit:
@@ -87,7 +100,7 @@ def _stream_tsv(q: LociQuery, rows: Iterable[dict], limit: int) -> Iterator[str]
 
 def stream_ndjson(q: LociQuery, rows: Iterable[dict], limit: int) -> Iterator[str]:
     state = {"rows": 0, "truncated": False}
-    buf: list[str] = []
+    buf: list[str] = [_header_json(q)]
     try:
         for r in _limited(rows, limit, state):
             buf.append(json.dumps(r, ensure_ascii=False) + "\n")
