@@ -6,8 +6,9 @@ gene if any of its names does, so coverage (``min_matched``) is counted over ter
 
 Prefix terms may carry options (POST only): ``exclude`` (names to drop), ``categories`` (keep these
 name categories, as ``GET /names`` reports them) and ``split`` (one term per expanded name, so
-coverage is counted per name). Limits: at least 3 characters, at most 500 names per prefix term and
-2,000 expanded names per request; beyond that the request is refused with ``prefix_too_broad``.
+coverage is counted per name). Limits: at least 3 characters, at most 5,000 names per prefix term and
+5,000 expanded names per request; beyond that the request is refused with ``prefix_too_broad``.
+A response echoes the first ECHO_NAMES names of a prefix (``truncated``); ``GET /names`` pages the rest.
 """
 from __future__ import annotations
 
@@ -21,8 +22,9 @@ from helpers.name_category import NAME_CATEGORIES, classify_name
 from helpers.names import normalize_name_token, parse_exact_name
 from helpers.pagination import MAX_NAMES_GET, MAX_PREFIX_EXPAND, MIN_PREFIX_LEN
 
-MAX_EXPANDED_NAMES = 500         # names after prefix expansion, over all terms (memory: names x hits)
-_SCAN_LIMIT = 5000                    # rows read from name_dict before a prefix is called too broad
+MAX_EXPANDED_NAMES = 5000        # names after prefix expansion, over all terms (memory: names x hits)
+_SCAN_LIMIT = 20_000                  # rows read from name_dict before a prefix is called too broad
+ECHO_NAMES = 200                      # names of one prefix a response lists; n_names has the count
 _TERM_FIELDS = ("q", "exclude", "categories", "split")
 _IN_CHUNK = 900
 
@@ -219,11 +221,12 @@ def resolve_terms(conn: sqlite3.Connection, raws: Sequence[RawTerm], mode: str) 
 
 def term_echo(term: dict) -> dict:
     """The expansion as a response reports it (no internal ids)."""
+    names = term["names"][:ECHO_NAMES]
     echo = {"index": term["index"], "input": term["input"], "kind": term["kind"],
-            "name": term["name"], "names": term["names"], "n_names": term["n_names"],
+            "name": term["name"], "names": names, "n_names": term["n_names"],
             "found": bool(term["name_ids"])}
     if term["kind"] == "prefix":
-        echo["truncated"] = False
+        echo["truncated"] = len(names) < term["n_names"]
     if term.get("from_prefix"):
         echo["from_prefix"] = term["from_prefix"]
     return echo

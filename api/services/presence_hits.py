@@ -12,7 +12,7 @@ from helpers.names import (
     parse_taxid_list,
 )
 from helpers.name_category import classify_name
-from helpers.pagination import MAX_NAMES_GET, MAX_PREFIX_EXPAND
+from helpers.pagination import MAX_NAMES_GET, MAX_PREFIX_EXPAND, NAMES_PAGE_DEFAULT
 from helpers.postings import iter_bits, ords_to_bitset, to_bitset
 from helpers.presence import _shared, scope_mask
 from helpers.source_codes import SOURCE_NAME_TO_CODE, SOURCES_LEGEND
@@ -429,8 +429,12 @@ def list_names_by_prefix_presence(
     exclude_taxids=None,
     alias: str | None = "suggest",
     sources=None,
+    limit: int = NAMES_PAGE_DEFAULT,
+    offset: int = 0,
 ) -> dict:
-    """Prefix discovery. ``sources`` limits the counted annotations (Ensembl/GenBank/RefSeq)."""
+    """Prefix discovery. ``sources`` limits the counted annotations (Ensembl/GenBank/RefSeq).
+    ``total`` is every name; ``results`` is the page ``offset``..``offset+limit`` of them, most
+    annotations first."""
     mode = parse_alias_mode(alias)
     source_codes = parse_sources(sources)
     stem = parse_prefix_query(prefix)
@@ -478,8 +482,11 @@ def list_names_by_prefix_presence(
                "n_annotations": n_ann, "n_alias_extra": extra}
         results.append(row)
     results.sort(key=lambda r: (-r["n_annotations"], -r["n_alias_extra"], r["name"]))
+    page = results[offset:offset + limit]
     return {
         "prefix": stem, "alias": mode, "include_taxids": include, "exclude_taxids": exclude,
         "source_filter": [SOURCE_LABELS[c] for c in source_codes],
-        "total": len(results), "results": results, "data_version": reader.data_version,
+        "total": len(results), "limit": limit, "offset": offset,
+        "next_offset": offset + len(page) if offset + len(page) < len(results) else None,
+        "results": page, "data_version": reader.data_version,
     }

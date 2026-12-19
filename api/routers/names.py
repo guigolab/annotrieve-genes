@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from helpers.concurrency import names_slot
 from helpers.cursor import QueryError
 from helpers.errors import http_for_query_error
+from helpers.pagination import NAMES_PAGE_DEFAULT, NAMES_PAGE_MAX
 from helpers.strict import reject_unknown_params
 from helpers.presence import presence_reader
 from services.presence_hits import list_names_by_prefix_presence
@@ -14,7 +15,7 @@ router = APIRouter()
 
 
 
-_GET_PARAMS = ("prefix", "include_taxids", "exclude_taxids", "alias", "sources")
+_GET_PARAMS = ("prefix", "include_taxids", "exclude_taxids", "alias", "sources", "limit", "offset")
 
 
 @router.get("/names", dependencies=[Depends(names_slot)],
@@ -46,6 +47,9 @@ def get_names(
     ),
     sources: str | None = Query(
         None, description="Comma-separated Ensembl, GenBank, RefSeq; counts only those annotations"),
+    limit: int = Query(NAMES_PAGE_DEFAULT, ge=1, le=NAMES_PAGE_MAX,
+                       description="Names per page (most annotations first)"),
+    offset: int = Query(0, ge=0, description="Names to skip; `next_offset` in the answer is the next page"),
 ):
     """
     Prefix discovery for building an exact gene-name set.
@@ -57,6 +61,6 @@ def get_names(
     try:
         return list_names_by_prefix_presence(
             presence_reader(), prefix, include_taxids=include_taxids,
-            exclude_taxids=exclude_taxids, alias=alias, sources=sources)
+            exclude_taxids=exclude_taxids, alias=alias, sources=sources, limit=limit, offset=offset)
     except QueryError as exc:
         raise http_for_query_error(exc) from exc

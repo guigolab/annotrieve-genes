@@ -14,7 +14,9 @@ MIN_Q_LEN = 3
 # Gene-name /hits caps (GET stays cacheable via nginx; POST is fallback)
 MAX_NAMES_GET = 200
 MAX_NAMES_POST = 200
-MAX_PREFIX_EXPAND = 500
+MAX_PREFIX_EXPAND = 5000        # names one prefix may expand to (measured: 3,500 names cost about 30 MiB)
+NAMES_PAGE_DEFAULT = 500        # /names: rows per page by default and at most
+NAMES_PAGE_MAX = 1000
 MIN_PREFIX_LEN = 3
 MAX_TAXIDS_FILTER = 50
 

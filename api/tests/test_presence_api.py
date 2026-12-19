@@ -402,15 +402,12 @@ def test_a_tsv_stream_dropped_before_reading_frees_its_slot(presence_client, mon
     assert hits_router._gated(fmt="json", **args).status_code == 200
 
 
-def test_prefixes_expand_to_at_most_500_names_in_total(tmp_path, monkeypatch) -> None:
+def _client_with_names(tmp_path, monkeypatch, many):
+    """A client over a presence index whose names are ``many`` (name -> (symbol ords, alias ords))."""
     import sys
     import settings as settings_mod
     from helpers import presence as presence_mod
     from main import create_app
-    from services.terms import MAX_EXPANDED_NAMES
-    assert MAX_EXPANDED_NAMES == 500
-    many = {f"slc{i:03d}": ([1], []) for i in range(300)}
-    many.update({f"znf{i:03d}": ([2], []) for i in range(300)})
     monkeypatch.setattr(sys.modules[__name__], "NAMES", many)
     root = tmp_path / "serve"
     (root / "v1").mkdir(parents=True)
@@ -418,14 +415,62 @@ def test_prefixes_expand_to_at_most_500_names_in_total(tmp_path, monkeypatch) ->
     (root / "current").symlink_to("v1")
     monkeypatch.setattr(settings_mod.settings, "PRESENCE_DIR", str(root))
     presence_mod.close_presence()
+    return TestClient(create_app()), presence_mod
+
+
+def test_prefixes_expand_to_at_most_5000_names_in_total(tmp_path, monkeypatch) -> None:
+    from services import terms
+    assert terms.MAX_EXPANDED_NAMES == 5000 and terms.MAX_PREFIX_EXPAND == 5000
+    monkeypatch.setattr(terms, "MAX_EXPANDED_NAMES", 500)
+    many = {f"slc{i:03d}": ([1], []) for i in range(300)}
+    many.update({f"znf{i:03d}": ([2], []) for i in range(300)})
+    client, presence_mod = _client_with_names(tmp_path, monkeypatch, many)
     try:
-        with TestClient(create_app()) as client:
+        with client:
             one = client.post("/hits", json={"terms": [{"q": "slc*", "split": True}]})
             assert one.status_code == 200 and len(one.json()["terms"]) == 300
             both = client.post("/hits", json={"terms": [{"q": "slc*", "split": True},
                                                         {"q": "znf*", "split": True}]})
             assert both.status_code == 422
             assert both.json()["detail"]["code"] == "prefix_too_broad"
+    finally:
+        presence_mod.close_presence()
+
+
+def test_a_prefix_over_the_old_500_limit_works_and_echoes_only_the_first_names(tmp_path, monkeypatch) -> None:
+    many = {f"hox{i:04d}": ([1 + i % 2], []) for i in range(620)}
+    client, presence_mod = _client_with_names(tmp_path, monkeypatch, many)
+    try:
+        with client:
+            r = client.get("/hits", params={"names": "hox*"})
+            assert r.status_code == 200
+            term = r.json()["terms"][0]
+            assert term["n_names"] == 620 and len(term["names"]) == 200 and term["truncated"] is True
+            assert term["names"][0] == "hox0000"
+            short = client.get("/hits", params={"names": "hox000*"}).json()["terms"][0]
+            assert short["n_names"] == 10 and len(short["names"]) == 10 and short["truncated"] is False
+    finally:
+        presence_mod.close_presence()
+
+
+def test_names_pages_in_the_same_order_as_the_full_list(tmp_path, monkeypatch) -> None:
+    many = {f"hox{i:04d}": ([1] * 1 if i % 3 else [1, 2], []) for i in range(620)}
+    client, presence_mod = _client_with_names(tmp_path, monkeypatch, many)
+    try:
+        with client:
+            full = client.get("/names", params={"prefix": "hox", "limit": 1000}).json()
+            assert full["total"] == 620 and len(full["results"]) == 620 and full["next_offset"] is None
+            seen, offset = [], 0
+            while offset is not None:
+                page = client.get("/names", params={"prefix": "hox", "limit": 250, "offset": offset}).json()
+                assert page["total"] == 620 and page["offset"] == offset and len(page["results"]) <= 250
+                seen += page["results"]
+                offset = page["next_offset"]
+            assert seen == full["results"]
+            assert client.get("/names", params={"prefix": "hox", "offset": 700}).json()["results"] == []
+            assert len(client.get("/names", params={"prefix": "hox"}).json()["results"]) == 500   # default page
+            for bad in ({"limit": 0}, {"limit": 1001}, {"offset": -1}):
+                assert client.get("/names", params={"prefix": "hox", **bad}).status_code == 422
     finally:
         presence_mod.close_presence()
 

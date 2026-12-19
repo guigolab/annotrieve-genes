@@ -2670,6 +2670,33 @@
               "description": "Comma-separated Ensembl, GenBank, RefSeq; counts only those annotations",
               "title": "Sources"
             }
+          },
+          {
+            "description": "Names per page (most annotations first)",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 500,
+              "description": "Names per page (most annotations first)",
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Names to skip; `next_offset` in the answer is the next page",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "description": "Names to skip; `next_offset` in the answer is the next page",
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
           }
         ],
         "responses": {
