@@ -77,6 +77,26 @@ server {
         add_header Cache-Control "no-store" always;
     }
 
+    # NCBI status: one shared answer, at most 30 s old; never cached.
+    location ~ ^/annotrieve-genes/api/v1/ncbi/status/?$ {
+        limit_req zone=genes_global burst=100 nodelay;
+        limit_req_status 429;
+
+        rewrite ^/annotrieve-genes/api/v1/?(.*)$ /$1 break;
+        proxy_pass http://annotrieve-genes-api:5000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Origin $http_origin;
+
+        proxy_connect_timeout 10s;
+        proxy_send_timeout 30s;
+        proxy_read_timeout 30s;
+
+        proxy_cache off;
+        add_header Cache-Control "no-store" always;
+    }
+
     # Downloads: queueing, status polling and the gzipped FASTA. Each request is short (the work runs
     # in the queue, not in the request); the file is streamed unbuffered. Never cached (a cached 200
     # would freeze a status).

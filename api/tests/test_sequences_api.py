@@ -726,6 +726,7 @@ def test_downloads_per_day_are_capped_per_ip_but_equal_requests_are_free(seq_cli
     own = q.pop("own_key")
     assert (own["active"], own["max_active"], own["slots"], q.pop("slots")) == (0, 3, 3, 3)
     assert q.pop("requests_per_s") > 0
+    assert q.pop("ncbi")["status"] == "unknown"          # checking is off in tests
     assert q | {"resets_at": None} == {
         "limit": 2, "used": 1, "remaining": 1, "window_hours": 24, "resets_at": None,
         "active": 0, "max_active": 2, "free_max_genes": 0}

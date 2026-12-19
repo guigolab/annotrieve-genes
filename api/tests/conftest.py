@@ -39,6 +39,13 @@ def _no_address_space_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(serve_backfill_cli, "_init_worker", lambda max_mib: None)
 
 
+@pytest.fixture(autouse=True)
+def _ncbi_status_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test asks the real NCBI whether it is up (TTL 0 = never check); the status tests turn it on."""
+    from settings import settings
+    monkeypatch.setattr(settings, "NCBI_STATUS_TTL_S", 0.0)
+
+
 def _init_shard(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))

@@ -33,6 +33,7 @@ from helpers.gffread_runner import (
     run_gffread,
 )
 from helpers.ncbi_eutils import NcbiError, NcbiEutilsClient, get_ncbi_client
+from helpers.ncbi_status import note_window, reason_of
 from helpers.tabix_fetch import release_memory
 from helpers.windows import CoalescedWindow, GenomicWindow, coalesce_windows, slice_sequence
 from services.seq_genes import Gene
@@ -101,9 +102,12 @@ def _submit_windows(windows: list[GenomicWindow], pool: ThreadPoolExecutor,
 
     def one(cw: CoalescedWindow) -> "str | NcbiError":
         try:
-            return client.fetch_window(
+            seq = client.fetch_window(
                 GenomicWindow(cw.accession, cw.start, cw.stop), allow_truncation=True).sequence
+            note_window(cw.accession, None)
+            return seq
         except NcbiError as exc:
+            note_window(cw.accession, reason_of(exc))
             return exc
 
     return parent, {(cw.accession, cw.start, cw.stop): pool.submit(one, cw) for cw in coalesced}

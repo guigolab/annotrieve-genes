@@ -443,6 +443,26 @@ class NcbiEutilsClient:
         self._request_with_retries(
             self._params("NC_000017.11", 1, 1), accession="NC_000017.11", attempts=2)
 
+    def probe(self) -> str | None:
+        """One 1 bp efetch with a short timeout and no retry. None: NCBI answered; else why not
+        (``timeout``, ``connection``, ``server_error``, ``rate_limited``, ``api_key_rejected``,
+        ``bad_response``)."""
+        self._bucket.acquire()
+        try:
+            r = self._client.post(EUTILS_EFETCH, data=self._params("NC_000017.11", 1, 1),
+                                  timeout=httpx.Timeout(6.0, connect=3.0))
+        except httpx.TimeoutException:
+            return "timeout"
+        except httpx.HTTPError:
+            return "connection"
+        if r.status_code == 429:
+            return "rate_limited"
+        if r.status_code >= 500:
+            return "server_error"
+        if r.status_code in (400, 401, 403) and "api key" in (r.text or "").lower():
+            return "api_key_rejected"
+        return None if r.status_code == 200 and (r.text or "").lstrip().startswith(">") else "bad_response"
+
     def _params(self, accession: str, start: int, stop: int) -> dict[str, str | int]:
         params: dict[str, str | int] = {
             "db": "nuccore",

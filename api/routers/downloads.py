@@ -23,6 +23,7 @@ from helpers.concurrency import plan_slot
 from helpers.cursor import QueryError
 from helpers.errors import error_detail, http_for_query_error
 from helpers.ncbi_eutils import NcbiError, get_ncbi_client, key_id
+from routers.ncbi import current_status
 from services import seq_keys
 from services.seq_export import PlanCount, count_plan, plan_resolver, run_export
 from services.seq_request import SeqRequest, parse_request
@@ -76,7 +77,7 @@ POST_RESPONSES = {
                                  "...)"},
     429: {**_ERR, "description": "`too_many_active_downloads` or `daily_quota_exceeded` for this "
                                  "client IP (see `Retry-After` and GET /downloads/quota)"},
-    503: {**_ERR, "description": "`downloads_queue_full`, `downloads_capacity`, "
+    503: {**_ERR, "description": "`ncbi_unavailable` (NCBI is down: see GET /ncbi/status), `downloads_queue_full`, `downloads_capacity`, "
                                  "`annotations_unavailable`, `locus_ref_index_unavailable`, "
                                  "`plan_busy` (too many GFF-reading requests at once; see Retry-After)"},
 }
@@ -267,6 +268,7 @@ def get_download_quota(request: Request):
             "free_max_genes": int(settings.DOWNLOADS_FREE_MAX_GENES),
             "requests_per_s": _rate(get_ncbi_client(), _sharers(ents)),
             "slots": int(settings.DOWNLOADS_SERVER_SLOTS),
+            "ncbi": current_status(),
             "own_key": {"active": active_downloads(owner, USER_KEY, ents),
                         "max_active": max_active(USER_KEY),
                         "slots": int(settings.DOWNLOADS_KEY_SLOTS),
@@ -289,6 +291,16 @@ def _refused(exc: Refused) -> HTTPException:
     return HTTPException(status_code=exc.status,
                          detail=error_detail(exc.code, str(exc), **exc.extra),
                          headers={"Retry-After": str(exc.retry_after)})
+
+
+def _refuse_when_ncbi_is_down() -> None:
+    """A new download would only fill its file with skipped genes: say so now (503) instead."""
+    st = current_status()
+    if st["status"] == "down":
+        raise HTTPException(status_code=503, detail=error_detail(
+            "ncbi_unavailable", "NCBI is not answering; the sequences cannot be fetched now. "
+            "Try again later (GET /ncbi/status tells when it is back)", ncbi=st),
+            headers={"Retry-After": str(st["retry_after_s"] or 30)})
 
 
 def _own_key(raw: str | None) -> str | None:
@@ -430,6 +442,7 @@ def create_download(body: DownloadBody, request: Request,
                     max_sequences=limit))
             size = max(size, n_seq)
 
+        _refuse_when_ncbi_is_down()
         owner = owner_key(client_ip(request))
         lane = USER_KEY if key else SERVER
         if key:

@@ -95,6 +95,9 @@ class Settings:
     # All API processes on a host share ONE NCBI budget through a small lock file (default: next to
     # the sequences results; set this to put it elsewhere, for example a volume shared by replicas).
     NCBI_RATE_STATE_FILE: str = os.getenv("NCBI_RATE_STATE_FILE", "")
+    # How long an answer to "is NCBI up?" is kept before the next caller of GET /ncbi/status asks NCBI
+    # again (one tiny request). 0 = never ask (the status stays "unknown").
+    NCBI_STATUS_TTL_S: float = _env_float("NCBI_STATUS_TTL_S", 30.0)
     # Only used when that file cannot be opened: each process then limits itself to
     # rate / NCBI_PROCESSES (set it to the number of gunicorn workers).
     NCBI_PROCESSES: int = _env_int("NCBI_PROCESSES", 1)
