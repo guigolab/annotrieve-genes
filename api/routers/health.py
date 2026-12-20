@@ -107,7 +107,7 @@ def _check_presence() -> dict:
     return out
 
 
-@router.get("/health")
+@router.get("/health", include_in_schema=False)
 def health():
     if not presence_enabled():
         return {"status": "ok"}

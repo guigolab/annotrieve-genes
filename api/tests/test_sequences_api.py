@@ -1588,3 +1588,11 @@ def test_the_report_header_caps_long_lists_and_keeps_each_line_whole():
     text = report_header(big, download_id="abc", data_version="dv", catalogue_date="2026-12-07",
                          n_genes=1, n_sequences=1, n_skipped=0, reasons={})
     assert "# request_json: (not written: " in text and "# catalogue_date: 2026-12-07" in text
+
+
+def test_the_example_body_of_the_docs_is_a_valid_request(seq_client):
+    from routers.downloads import DownloadBody
+    client, _ = seq_client
+    [example] = DownloadBody.model_json_schema()["examples"]
+    r = estimate(client, example)
+    assert r.status_code == 200, r.text

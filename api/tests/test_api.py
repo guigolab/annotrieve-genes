@@ -431,7 +431,7 @@ def test_docs_load_the_schema_relative_to_themselves(client: TestClient) -> None
         assert "'openapi.json'" in r.text or '"openapi.json"' in r.text
         assert "/openapi.json" not in r.text
     schema = client.get("/openapi.json").json()
-    assert schema["servers"] == [{"url": "."}]
+    assert [x["description"] for x in schema["servers"]] == ["Production server"]   # the public URL, for the docs
     assert "/docs" not in schema["paths"] and "/redoc" not in schema["paths"]
 
 

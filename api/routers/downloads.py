@@ -14,7 +14,7 @@ import os
 from collections.abc import Iterator
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Header, HTTPException, Path, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -57,6 +57,10 @@ from settings import settings
 router = APIRouter()
 
 _ERR = {"description": "Error: `detail` is `{code, message, ...}`."}
+
+
+def _download_id():
+    return Path(..., description="Download identifier, as returned by `POST /downloads`.")
 _FASTA_HEADERS = {
     "X-Sequence-Count": {"description": "Sequences in the FASTA", "schema": {"type": "integer"}},
     "X-Skipped-Count": {"description": "Genes skipped (see the report)", "schema": {"type": "integer"}},
@@ -131,7 +135,10 @@ class TranscriptPlan(BaseModel):
 class DownloadBody(BaseModel):
     """Exactly one of ``query``, ``loci``, ``items`` or ``ids`` selects the genes."""
 
-    model_config = ConfigDict(extra="forbid")     # a typo'd field is an error, not silently ignored
+    model_config = ConfigDict(
+        extra="forbid",     # a typo'd field is an error, not silently ignored
+        json_schema_extra={"examples": [
+            {"action": "cds", "query": {"names": ["TP53", "BRCA1"], "include_taxids": [9606]}}]})
 
     action: str | None = Field(None, description="cds | transcript | protein | genomic")
     query: dict[str, Any] | None = Field(
@@ -254,13 +261,13 @@ def _stored_file(rid: str) -> bool:
     return fasta_path(rid).is_file()
 
 
-@router.get("/downloads/quota", summary="Downloads left for this client today",
+@router.get("/downloads/quota", summary="Get the downloads left for this client today",
             responses={200: {"description": "Rolling 24-hour quota of the calling IP."}})
 def get_download_quota(request: Request):
-    """New downloads used and left in the last 24 hours (an equal request is free), and the
-    downloads of this client that are waiting or running now. `active` and `max_active` are those
-    on the service's NCBI key; `own_key` those on a key the client brings, which have no daily
-    quota."""
+    """Returns the new downloads this client used and has left in the last 24 hours (an equal
+    request is free), and the downloads of this client that are waiting or running now. `active`
+    and `max_active` are those on the service's NCBI key; `own_key` those on a key the client
+    brings, which have no daily quota. `ncbi` is the same status as `GET /ncbi/status`."""
     owner = owner_key(client_ip(request))
     q = quota_status(owner)
     ents = recent_entries()
@@ -368,12 +375,15 @@ def create_download(body: DownloadBody, request: Request,
                         description="your own NCBI API key (optional): the download waits in its "
                                     "own queue, uses that key's request budget and no daily quota. "
                                     "Held in memory until the download ends.")):
-    """Queue a CDS, transcript, protein or genomic (whole span with introns) FASTA for the genes of a query or an explicit list.
+    """Queues a FASTA download of CDS, transcript, protein or genomic sequences (the whole span,
+    with introns) for the genes of a query or an explicit list.
 
     A few downloads run at once and share the service's NCBI request budget; with your own key
     (header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The
-    answer is `202` with the status; poll `GET /downloads/{id}` and fetch `/fasta` when `state`
-    is `done`. An equal request returns the download that exists.
+    answer is `202` with the status; poll `GET /downloads/{download_id}` and fetch
+    `GET /downloads/{download_id}/fasta` when `state` is `done`. An equal request returns the
+    download that exists. While NCBI is down (see `GET /ncbi/status`) a new download is refused with
+    `503` `ncbi_unavailable`. With `dry_run=true` it only counts and estimates.
     """
     req = _parse(body, default_action="cds" if dry_run else None)
     key = None if dry_run else _own_key(ncbi_api_key)
@@ -515,14 +525,14 @@ def _plan_genes(src: Source, resolver, genes: list, loci_out: list) -> None:
 
 
 @router.post("/transcripts", response_model=TranscriptPlan,
-             summary="Which transcripts a request would pick",
+             summary="List the transcripts a request would pick",
              responses={413: _ERR, 422: _ERR, 503: _ERR})
 def list_transcripts(body: DownloadBody):
-    """The candidate transcripts of every gene of the request, with the metrics behind the choice
-    and the ones the rule selects. Same body as `POST /downloads`.
+    """Returns the candidate transcripts of every gene of the request, with the metrics behind the
+    choice and the ones the rule selects. It takes the same body as `POST /downloads`.
 
-    Reads the GFF slices (no network, nothing stored). A client can change the selection and post
-    the resulting ``loci`` to ``/downloads``.
+    It reads the GFF slices (no network, nothing stored). A client can change the selection and post
+    the resulting `loci` to `POST /downloads`.
     """
     req = _parse(body)
     src = _open_source(req)
@@ -534,15 +544,15 @@ def list_transcripts(body: DownloadBody):
 
 
 @router.get("/genes/{locus_ref}/transcripts", response_model=PlanGene,
-            summary="Transcripts of one gene", responses={404: _ERR, 422: _ERR, 503: _ERR})
+            summary="List the transcripts of one gene", responses={404: _ERR, 422: _ERR, 503: _ERR})
 def get_gene_transcripts(
-    locus_ref: str,
+    locus_ref: str = Path(..., description="Gene reference in the form `annotation_id:local_id`, as returned by `GET /loci`."),
     action: str = Query("cds", description="cds | transcript | protein | genomic: decides which transcripts "
                                            "are eligible (`cds`/`protein` need a CDS)"),
     transcript: str | None = Query(None, description="selection preset (default `longest`)"),
 ):
-    """Every transcript of one gene (`annotation_id:local_id`) with its metrics, and which one
-    the preset would select."""
+    """Returns every transcript of one gene with its metrics, and which one the `transcript`
+    preset would select."""
     data: dict[str, Any] = {"action": action, "loci": [locus_ref]}
     if transcript:
         data["transcript"] = transcript
@@ -576,12 +586,12 @@ def _known(rid: str) -> dict:
     return st
 
 
-@router.get("/downloads/{download_id}", summary="Status of a download",
+@router.get("/downloads/{download_id}", summary="Get the status of a download",
             responses={404: _ERR})
-def get_download(download_id: str, request: Request):
-    """`state` is `queued`, `running`, `done` or `failed`. While waiting, `queue_position` tells how
-    many downloads are ahead; while running, `progress` counts genes. `Retry-After` says when to
-    ask again."""
+def get_download(request: Request, download_id: str = _download_id()):
+    """Returns the status of a download. `state` is `queued`, `running`, `done` or `failed`. While
+    waiting, `queue_position` tells how many downloads are ahead; while running, `progress` counts
+    genes. The `Retry-After` header says when to ask again."""
     st = _known(download_id)
     headers = {"Retry-After": "5"} if st.get("state") in ("queued", "running") else None
     return JSONResponse(_payload(request, download_id, st), headers=headers)
@@ -612,14 +622,17 @@ def _stream(fh, rid: str) -> Iterator[bytes]:
     mark_downloaded(rid)
 
 
-@router.get("/downloads/{download_id}/fasta", summary="The FASTA (gzip)",
+@router.get("/downloads/{download_id}/fasta", summary="Download the FASTA of a finished download",
             responses={200: {"description": "gzip-compressed FASTA (`application/gzip`). "
                                             "Removed 10 minutes after the first complete download.",
                              "headers": _FASTA_HEADERS,
                              "content": {"application/gzip": {"schema": {"type": "string",
                                                                           "format": "binary"}}}},
                        404: _ERR, 409: {**_ERR, "description": "`download_not_ready`"}})
-def get_download_fasta(download_id: str):
+def get_download_fasta(download_id: str = _download_id()):
+    """Returns the gzipped FASTA of a finished download. It answers `409` `download_not_ready`
+    (with a `Retry-After` header) while `state` is not `done`, `404` when the download is unknown or
+    has been removed, and the error of the download when `state` is `failed`."""
     st = _ready(download_id)
     try:
         fh = open(fasta_path(download_id), "rb")        # opened now: a purge cannot unlink it half-way
@@ -637,10 +650,13 @@ def get_download_fasta(download_id: str):
                  "X-Download-Id": download_id, "X-Data-Version": str(st.get("data_version", ""))})
 
 
-@router.get("/downloads/{download_id}/report", summary="Per-gene outcome table (tsv), after a header of # lines describing the request",
+@router.get("/downloads/{download_id}/report", summary="Download the per-gene report of a finished download",
             responses={200: {"description": "tsv", "content": {"text/tab-separated-values": {
                 "schema": {"type": "string"}}}}, 404: _ERR, 409: _ERR})
-def get_download_report(download_id: str):
+def get_download_report(download_id: str = _download_id()):
+    """Returns a tab-separated table with one row per gene and what happened to it: `ok` (with the
+    transcript used) or `skipped` (with the reason). It starts with `#` lines that describe the
+    request. It answers `409` while the download is not `done`, like `GET /downloads/{download_id}/fasta`."""
     _ready(download_id)
     manifest = result_dir(download_id) / "manifest.tsv"
     if not manifest.is_file():
@@ -654,9 +670,9 @@ def get_download_report(download_id: str):
 
 @router.delete("/downloads/{download_id}", status_code=204, summary="Cancel or delete a download",
                responses={404: _ERR})
-def delete_download(download_id: str, request: Request):
-    """Takes it out of the queue, stops it if running (at the next batch), or deletes the files.
-    Only the client that asked for it may delete it."""
+def delete_download(request: Request, download_id: str = _download_id()):
+    """Takes the download out of the queue, stops it if it is running (at the next batch), or deletes
+    its files. Only the client that asked for it may delete it."""
     st = _known(download_id)
     if st.get("owner") != owner_key(client_ip(request)):
         raise HTTPException(status_code=403, detail=error_detail(

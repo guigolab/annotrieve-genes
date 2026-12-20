@@ -30,6 +30,16 @@ router = APIRouter(dependencies=[Depends(annotations_slot)])
 _MATCH_DESC = "any (union over terms, default) or all (intersection over terms)"
 
 
+_LOCAL_ID_DESC = "Gene number inside the annotation (the `local_id` of a gene card, or the part of a `locus_ref` after the last `:`)."
+
+
+def _locus_ref():
+    return Path(..., description="Gene reference in the form `annotation_id:local_id`, as returned by `GET /loci`.")
+
+
+def _ann_id():
+    return Path(..., description="Annotation identifier, as returned by `GET /hits` and `GET /loci`.")
+
 
 def _one_prefix(q: str | None, prefix: str | None) -> str | None:
     """``q`` and ``prefix`` are the same filter; giving both with different values is an error."""
@@ -39,14 +49,13 @@ def _one_prefix(q: str | None, prefix: str | None) -> str | None:
     return prefix or q
 
 
-@router.get("/annotations/{annotation_id}/namespaces")
-def get_annotation_namespaces(annotation_id: str):
-    """Namespaces present in this annotation's shard, with the number of distinct accessions.
-
-    ``results`` lists everything at once (it is never paged): ``limit`` and ``offset`` in the answer
-    only repeat ``total`` and 0, and ``next_cursor`` is always null. Namespaces are the places an
-    accession can come from; use one in the accessions route below to browse it. ``symbol`` and
-    ``alias`` are not databases: they are the two kinds of gene name that ``/hits`` searches.
+@router.get("/annotations/{annotation_id}/namespaces",
+            summary="List the databases a gene's identifiers come from in one annotation")
+def get_annotation_namespaces(annotation_id: str = _ann_id()):
+    """Lists the databases (namespaces) that the identifiers of this annotation's genes come from,
+    with the number of distinct accessions of each. The list is never paged. Use one of them in
+    `GET /annotations/{annotation_id}/namespaces/{namespace}/accessions` to browse it. `symbol` and
+    `alias` are not databases: they are the two kinds of gene name that `GET /hits` searches.
     """
     conn = annotation_shard(annotation_id)
     try:
@@ -56,10 +65,11 @@ def get_annotation_namespaces(annotation_id: str):
 
 
 @router.get(
-    "/annotations/{annotation_id}/namespaces/{namespace:path}/accessions"
+    "/annotations/{annotation_id}/namespaces/{namespace:path}/accessions",
+    summary="List the accessions of one database in one annotation",
 )
 def get_annotation_namespace_accessions(
-    annotation_id: str,
+    annotation_id: str = _ann_id(),
     namespace: str = Path(
         ...,
         description=(
@@ -76,12 +86,13 @@ def get_annotation_namespace_accessions(
     ),
     prefix: str | None = Query(
         None, description="Optional accession prefix (min 3 characters); same as `q`"),
-    limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
-    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, description="Maximum number of results per page (default 100, at most 200)."),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Number of results to skip (at most 10,000); use `cursor` to go deeper."),
     cursor: str | None = Query(
         None, description="`next_cursor` of the previous page; use it instead of `offset`"),
 ):
-    """Paginated accessions under one namespace on this annotation's shard."""
+    """Lists the accessions of one database (namespace) in this annotation, one page at a time.
+    Filter by prefix with `q` or `prefix`. Follow `next_cursor` for the next page."""
     try:
         q = _one_prefix(q, prefix)
         offset = resolve_offset(cursor, offset)
@@ -123,9 +134,9 @@ def get_annotation_namespace_accessions(
     return page
 
 
-@router.get("/annotations/{annotation_id}/genes")
+@router.get("/annotations/{annotation_id}/genes", summary="List the genes of one annotation")
 def get_annotation_genes(
-    annotation_id: str,
+    annotation_id: str = _ann_id(),
     names: str | None = Query(
         None,
         description=(
@@ -156,12 +167,14 @@ def get_annotation_genes(
             "(alignment records like `cDNA_match`, for one) are left out of the list and its total."
         ),
     ),
-    limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
-    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, description="Maximum number of results per page (default 100, at most 200)."),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Number of results to skip (at most 10,000); use `cursor` to go deeper."),
     cursor: str | None = Query(
         None, description="`next_cursor` of the previous page; use it instead of `offset`"),
 ):
-    """Paginated gene cards for one annotation (optional names/curies/prefix filter)."""
+    """Lists the genes of one annotation as gene cards, one page at a time. Without a filter it
+    lists them all; filter with one of `names` (exact gene names), `curies` (cross-references such as
+    `namespace:accession`) or `prefix`. Follow `next_cursor` for the next page."""
     try:
         offset = resolve_offset(cursor, offset)
     except QueryError as exc:
@@ -191,12 +204,12 @@ def get_annotation_genes(
         conn.close()
 
 
-@router.get("/annotations/{annotation_id}/feature-types")
-def get_annotation_feature_types(annotation_id: str):
-    """Feature types in this annotation's gene list, with the number of rows of each.
-
-    Use it to see what `/genes` holds beyond genes (alignment records such as `cDNA_match`), and
-    pass the ones you want as `feature_type`. Never paged.
+@router.get("/annotations/{annotation_id}/feature-types",
+            summary="List the feature types of one annotation's genes")
+def get_annotation_feature_types(annotation_id: str = _ann_id()):
+    """Lists the feature types in this annotation's gene list, with the number of rows of each. Use
+    it to see what `GET /annotations/{annotation_id}/genes` holds beyond genes (alignment records
+    such as `cDNA_match`), and pass the ones you want as `feature_type`. The list is never paged.
     """
     conn = annotation_shard(annotation_id)
     try:
@@ -205,12 +218,13 @@ def get_annotation_feature_types(annotation_id: str):
         conn.close()
 
 
-@router.get("/annotations/{annotation_id}/genes/{local_id}/xrefs")
+@router.get("/annotations/{annotation_id}/genes/{local_id}/xrefs",
+            summary="List the cross-references of one gene of an annotation")
 def get_annotation_gene_xrefs(
-    annotation_id: str,
-    local_id: int = Path(..., ge=0, le=2**63 - 1),
-    limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
-    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    annotation_id: str = _ann_id(),
+    local_id: int = Path(..., ge=0, le=2**63 - 1, description=_LOCAL_ID_DESC),
+    limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, description="Maximum number of results per page (default 100, at most 200)."),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Number of results to skip (at most 10,000); use `cursor` to go deeper."),
     cursor: str | None = Query(
         None, description="`next_cursor` of the previous page; use it instead of `offset`"),
     namespace: str | None = Query(
@@ -223,7 +237,9 @@ def get_annotation_gene_xrefs(
     level: int | None = Query(
         None, ge=0, le=2, description="Only xrefs found at this level: 0 gene, 1 transcript, 2 CDS."),
 ):
-    """Paginated xrefs of one gene in this annotation's shard, with a per-namespace summary."""
+    """Lists the cross-references (xrefs) of one gene of this annotation, one page at a time, with a
+    summary per database (namespace). Same as `GET /genes/{locus_ref}/xrefs`, with the annotation and
+    the gene in the path."""
     try:
         offset = resolve_offset(cursor, offset)
     except QueryError as exc:
@@ -261,12 +277,13 @@ def get_annotation_gene_xrefs(
     return page
 
 
-@router.get("/annotations/{annotation_id}/genes/{local_id}")
+@router.get("/annotations/{annotation_id}/genes/{local_id}", summary="Get one gene of an annotation")
 def get_annotation_gene(
-    annotation_id: str,
-    local_id: int = Path(..., ge=0, le=2**63 - 1),
+    annotation_id: str = _ann_id(),
+    local_id: int = Path(..., ge=0, le=2**63 - 1, description=_LOCAL_ID_DESC),
 ):
-    """One gene locus card from this annotation's gene corpus shard."""
+    """Returns one gene card from this annotation. Same as `GET /genes/{locus_ref}`, with the
+    annotation and the gene in the path."""
     conn = annotation_shard(annotation_id)
     try:
         row = get_gene(conn, local_id, annotation_id)
@@ -290,23 +307,25 @@ def _split_locus_ref(locus_ref: str) -> tuple[str, int]:
     return annotation_id, int(local)
 
 
-@router.get("/genes/{locus_ref}")
-def get_gene_by_locus_ref(locus_ref: str):
-    """One gene card by its `locus_ref` (`annotation_id:local_id`, as returned by `/loci`)."""
+@router.get("/genes/{locus_ref}", summary="Get one gene by its locus reference")
+def get_gene_by_locus_ref(locus_ref: str = _locus_ref()):
+    """Returns one gene card, found by its `locus_ref`. Same as
+    `GET /annotations/{annotation_id}/genes/{local_id}`, with the reference in one path segment."""
     annotation_id, local_id = _split_locus_ref(locus_ref)
     return get_annotation_gene(annotation_id, local_id)
 
 
-@router.get("/genes/{locus_ref}/xrefs")
+@router.get("/genes/{locus_ref}/xrefs", summary="List the cross-references of one gene by its locus reference")
 def get_gene_xrefs_by_locus_ref(
-    locus_ref: str,
-    limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
-    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    locus_ref: str = _locus_ref(),
+    limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, description="Maximum number of results per page (default 100, at most 200)."),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Number of results to skip (at most 10,000); use `cursor` to go deeper."),
     cursor: str | None = Query(
         None, description="`next_cursor` of the previous page; use it instead of `offset`"),
     namespace: str | None = Query(None, description="Only this namespace (see the nested route)."),
     level: int | None = Query(None, ge=0, le=2, description="Only this level: 0 gene, 1 transcript, 2 CDS."),
 ):
-    """Cross-references of one gene by its `locus_ref`; same answer as the nested route."""
+    """Lists the cross-references (xrefs) of one gene, found by its `locus_ref`. Same answer as
+    `GET /annotations/{annotation_id}/genes/{local_id}/xrefs`."""
     annotation_id, local_id = _split_locus_ref(locus_ref)
     return get_annotation_gene_xrefs(annotation_id, local_id, limit, offset, cursor, namespace, level)

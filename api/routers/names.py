@@ -18,7 +18,7 @@ router = APIRouter()
 _GET_PARAMS = ("prefix", "include_taxids", "exclude_taxids", "alias", "sources", "limit", "offset")
 
 
-@router.get("/names", dependencies=[Depends(names_slot)],
+@router.get("/names", summary="Expand a prefix into gene names", dependencies=[Depends(names_slot)],
             responses={503: {"description": "names_busy: too many /names requests at once (Retry-After)"}})
 def get_names(
     request: Request,
@@ -52,10 +52,13 @@ def get_names(
     offset: int = Query(0, ge=0, description="Names to skip; `next_offset` in the answer is the next page"),
 ):
     """
-    Prefix discovery for building an exact gene-name set.
+    Expands a prefix (for example `hox`, without `*`, at least 3 characters) into the gene names
+    that start with it, grouped by kind (`exact`, `numbered`, `homeolog`, `pseudogene`, `predicted`,
+    `other`). Each name comes with the number of annotations that carry it in the scope you set.
 
-    Returns categorized accessions with taxon-scoped annotation counts.
-    Use ``GET|POST /hits`` with the selected exact names to find annotations.
+    The answer is one page of names, most annotations first. `total` is the number of names;
+    follow `next_offset` (use it as `offset`) until it is `null`. Use the names you pick with
+    `GET /hits`.
     """
     reject_unknown_params(request, _GET_PARAMS)
     try:

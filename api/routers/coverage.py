@@ -21,15 +21,16 @@ def _has_named_table(conn) -> bool:
     return row is not None
 
 
-@router.get("/coverage", summary="Annotations and organisms per clade, and how many carry gene names")
+@router.get("/coverage", summary="Count annotations and organisms per clade")
 def get_coverage(
     request: Request,
     taxids: str = Query(..., description=f"Comma-separated NCBI taxids (at most {MAX_COVERAGE_TAXIDS})"),
 ):
     """
-    For each taxid: annotations in the index under that clade, those whose GFF carries at least
-    one gene name, and the same two counts in distinct organisms. Older index builds do not
-    record which annotations carry names: then ``available`` is false and ``results`` is empty.
+    Returns, for each taxid, the annotations in the index under that clade, how many of them carry
+    at least one gene name (the ones a name search can reach), and the same two counts in distinct
+    organisms. Older index builds do not record which annotations carry names: then `available` is
+    false and `results` is empty.
     """
     reject_unknown_params(request, ("taxids",))
     try:

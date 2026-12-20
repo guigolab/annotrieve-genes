@@ -143,7 +143,7 @@ def _wrap(**kwargs):
         raise http_for_query_error(exc) from exc
 
 
-@router.get("/loci")
+@router.get("/loci", summary="Get gene coordinates")
 def get_loci(
     request: Request,
     names: str = Query(..., description="Comma-separated gene names; name* is a prefix term (3+ characters, expanded server-side, echoed in `terms`)"),
@@ -159,7 +159,10 @@ def get_loci(
     limit: int | None = Query(None, description="JSON: page size. Other formats: stop after this many rows (omit to use the export cap, which refuses oversized unscoped queries with 413)"),
     cursor: str | None = Query(None, description="JSON pagination cursor"),
 ):
-    """Gene coordinates for the matching genes, one row per gene, deterministic order."""
+    """Returns where the genes are: one row per matching gene, in a fixed order, as JSON (paged
+    with `limit` and `cursor`), TSV or NDJSON. It takes the same names and scope filters as
+    `GET /hits`. With `dry_run=true` it returns only the counts. An unscoped export above the row
+    cap is refused with `413` `export_too_large`: narrow the filters or set `limit`."""
     reject_unknown_params(request, _GET_PARAMS)
     return _wrap(names=names, include_taxids=include_taxids, exclude_taxids=exclude_taxids,
                  alias=alias, annotation_ids=annotation_ids, sources=sources,
@@ -167,9 +170,10 @@ def get_loci(
                  max_names=MAX_NAMES_GET)
 
 
-@router.post("/loci")
+@router.post("/loci", summary="Get gene coordinates (POST)")
 def post_loci(body: LociBody):
-    """Same as GET /loci for longer name lists."""
+    """Same as `GET /loci`, with the filters in a JSON body instead of the query string. Use it
+    when the list of names is longer than about 200, which would make the URL too long."""
     return _wrap(names=body.names, terms=body.terms, include_taxids=body.include_taxids,
                  exclude_taxids=body.exclude_taxids, alias=body.alias,
                  annotation_ids=body.annotation_ids, sources=body.sources,

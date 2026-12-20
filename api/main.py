@@ -119,34 +119,29 @@ def _compact_validation_errors(exc: RequestValidationError) -> list[dict]:
 def create_app() -> FastAPI:
     configure_logging()
     app = FastAPI(
-        title="Annotrieve genes",
+        title="Annotrieve Genes API",
         description=(
-            "From gene names to annotations, gene coordinates and sequences.\n\n"
-            "- **search**: `/names` (prefix discovery), `/hits` (which annotations contain "
-            "these exact gene names).\n"
-            "- **loci**: `/loci` (where those genes are: one row per gene, as json, tsv "
-            "or ndjson).\n"
-            "- **distributions**: `POST /distributions` (gene length per clade) and "
-            "`GET /distributions/{taxid}/points` (one dot per annotation).\n"
-            "- **downloads**: `/downloads` (queue a CDS, transcript or protein FASTA for up to "
-            "1,000 genes, poll it, fetch the gzipped file; `?dry_run=true` estimates), "
-            "`/downloads/quota`, optionally with your own NCBI API key, and `/transcripts` and `/genes/{locus_ref}/transcripts` (which transcripts a request would pick).\n"
-            "- **annotations**: per-annotation genes and cross-references (legacy shard-backed)."
+            "Annotrieve Genes finds genes across the genome annotations in Annotrieve. Give it "
+            "gene names (symbols or synonyms) and it tells you which annotations contain them, "
+            "where the genes are, how long they are across clades, and gives you their sequences "
+            "as FASTA. It also serves per-annotation gene cards and cross-references. It reads the "
+            "same GFF3 annotations as the Annotrieve API (https://genome.crg.es/annotrieve), is "
+            "refreshed every day, and powers the Genes page of the portal. It is public and "
+            "read-only, and needs no authentication. FASTA downloads are queued and run a few at a "
+            "time; a request that brings its own NCBI API key waits in a separate queue and does "
+            "not use the daily quota."
         ),
         openapi_tags=[
-            {"name": "system", "description": "Liveness."},
-            {"name": "search", "description": "Gene-name discovery and annotation presence."},
-            {"name": "loci", "description": "Gene coordinates."},
-            {"name": "distributions", "description": "Gene length per annotation, by clade."},
-            {"name": "downloads", "description": "Queued FASTA downloads, quota and transcript plans."},
-            {"name": "annotations", "description": "Per-annotation genes and xrefs (legacy)."},
+            {"name": "search", "description": "Find annotations by gene name: expand a prefix into names, and list the annotations that contain exact names."},
+            {"name": "loci", "description": "Gene coordinates: one row per gene, as JSON, TSV or NDJSON."},
+            {"name": "distributions", "description": "Gene length per annotation, summarised by clade or as one dot per annotation."},
+            {"name": "downloads", "description": "Queued FASTA downloads (CDS, transcript, protein or genomic), the daily quota, whether NCBI is answering, and which transcripts a request would pick."},
+            {"name": "genes", "description": "Gene cards and cross-references (xrefs) of one annotation or one gene."},
         ],
         version="1.1.0",
         lifespan=lifespan,
-        # Behind nginx the API lives under a path prefix (/annotrieve-genes/api/v1) that it never
-        # sees. A relative server resolves against the schema's own URL, so "Try it out" calls the
-        # prefix the docs were opened under.
-        servers=[{"url": "."}],
+        # The public URL (behind nginx the API lives under this prefix and never sees it).
+        servers=[{"url": "https://genome.crg.es/annotrieve-genes/api/v1", "description": "Production server"}],
         # Built-in docs load the schema from "/openapi.json", the host root: replaced below.
         docs_url=None,
         redoc_url=None,
@@ -160,6 +155,16 @@ def create_app() -> FastAPI:
     @app.get("/redoc", include_in_schema=False)
     def redoc_docs() -> HTMLResponse:
         return get_redoc_html(openapi_url="openapi.json", title=f"{app.title} - ReDoc")
+
+    # FastAPI's own `contact=` needs the email-validator package (a warning at every start without it).
+    _openapi = app.openapi
+
+    def openapi_with_contact() -> dict:
+        schema = _openapi()
+        schema["info"].setdefault("contact", {"email": "emilio.righi@crg.eu"})
+        return schema
+
+    app.openapi = openapi_with_contact  # type: ignore[method-assign]
 
     app.add_middleware(DataVersionCache)
 

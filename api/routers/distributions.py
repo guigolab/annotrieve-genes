@@ -114,21 +114,22 @@ def _run_summary(body: DistributionsBody):
         release_loci_slot()
 
 
-@router.post("/distributions", summary="Gene length per annotation, summarised by clade")
+@router.post("/distributions", summary="Summarise gene length by clade")
 def post_distributions(body: DistributionsBody):
-    """Length of each gene (end - start + 1) across annotations, grouped into the clades you give.
+    """Returns how long a gene is across annotations, summarised per clade. The length of a gene is
+    `end - start + 1`.
 
-    ``columns`` is a list of ``{id, taxids}``; each column holds the annotations under any of its
-    taxids (no columns: one column with everything). The answer is a compact table like `/hits`:
-    ``fields`` names the positions of each row, and a row is one (name, column) cell with the
+    `columns` is a list of `{id, taxids}`; each column holds the annotations under any of its
+    taxids (no columns: one column with everything). The answer is a compact table like `GET /hits`:
+    `fields` names the positions of each row, and a row is one (name, column) cell with the
     number of annotations that have the gene, how many of them have several copies, the exact
-    mean / min / quartiles / max of the per-annotation length, and a 40-bucket histogram over the
-    fixed log scale in ``bins``. Cells without the gene are left out; ``columns[].n_annotations``
+    mean, minimum, quartiles and maximum of the per-annotation length, and a 40-bucket histogram
+    over the fixed log scale in `bins`. Cells without the gene are left out; `columns[].n_annotations`
     is the denominator.
 
     When an annotation has several matching genes, its value is their mean length and it is
-    counted in ``n_multi_copy``. Genes that only carry the name as an alias are used only when
-    the annotation has no symbol gene, and never with ``alias=off``.
+    counted in `n_multi_copy`. Genes that only carry the name as an alias are used only when
+    the annotation has no symbol gene, and never with `alias=off`.
     """
     try:
         return _run_summary(body)
@@ -167,7 +168,7 @@ def _run_points(taxid: int, name: str, alias, sources, annotation_ids):
         release_loci_slot()
 
 
-@router.get("/distributions/{taxid}/points", summary="Gene length of every annotation of one clade")
+@router.get("/distributions/{taxid}/points", summary="List gene length for every annotation of one clade")
 def get_distribution_points(
     request: Request,
     taxid: int = Path(..., ge=1, description="NCBI taxid of the clade"),
@@ -176,11 +177,11 @@ def get_distribution_points(
     sources: str | None = Query(None, description="Comma-separated Ensembl, GenBank, RefSeq"),
     annotation_ids: str | None = Query(None, description="Restrict to these annotation ids"),
 ):
-    """One row per annotation under ``taxid`` that has the gene: ``[annotation_id, taxid, length,
-    copies, via]``. ``length`` is the mean when there are several copies (``copies`` > 1); ``via`` is
-    0 for symbol genes and 1 when only an alias matched. Same envelope as ``POST /distributions``,
-    so a client can draw a clade's cell and its dots from the same fields. Organism, assembly and
-    source are not repeated: join them on ``annotation_id`` from ``/hits``."""
+    """Returns one row per annotation under `taxid` that has the gene, as `[annotation_id, taxid,
+    length, copies, via]`. `length` is the mean when there are several copies (`copies` > 1); `via`
+    is 0 for symbol genes and 1 when only an alias matched. It has the same envelope as
+    `POST /distributions`, so a client can draw a clade's cell and its dots from the same fields.
+    Organism, assembly and source are not repeated: join them on `annotation_id` from `GET /hits`."""
     reject_unknown_params(request, _POINTS_PARAMS)
     try:
         return _run_points(taxid, name, alias, sources, annotation_ids)

@@ -170,6 +170,20 @@
       "DownloadBody": {
         "additionalProperties": false,
         "description": "Exactly one of ``query``, ``loci``, ``items`` or ``ids`` selects the genes.",
+        "examples": [
+          {
+            "action": "cds",
+            "query": {
+              "include_taxids": [
+                9606
+              ],
+              "names": [
+                "TP53",
+                "BRCA1"
+              ]
+            }
+          }
+        ],
         "properties": {
           "action": {
             "anyOf": [
@@ -820,22 +834,27 @@
     }
   },
   "info": {
-    "description": "From gene names to annotations, gene coordinates and sequences.\n\n- **search**: `/names` (prefix discovery), `/hits` (which annotations contain these exact gene names).\n- **loci**: `/loci` (where those genes are: one row per gene, as json, tsv or ndjson).\n- **distributions**: `POST /distributions` (gene length per clade) and `GET /distributions/{taxid}/points` (one dot per annotation).\n- **downloads**: `/downloads` (queue a CDS, transcript or protein FASTA for up to 1,000 genes, poll it, fetch the gzipped file; `?dry_run=true` estimates), `/downloads/quota`, optionally with your own NCBI API key, and `/transcripts` and `/genes/{locus_ref}/transcripts` (which transcripts a request would pick).\n- **annotations**: per-annotation genes and cross-references (legacy shard-backed).",
-    "title": "Annotrieve genes",
+    "contact": {
+      "email": "emilio.righi@crg.eu"
+    },
+    "description": "Annotrieve Genes finds genes across the genome annotations in Annotrieve. Give it gene names (symbols or synonyms) and it tells you which annotations contain them, where the genes are, how long they are across clades, and gives you their sequences as FASTA. It also serves per-annotation gene cards and cross-references. It reads the same GFF3 annotations as the Annotrieve API (https://genome.crg.es/annotrieve), is refreshed every day, and powers the Genes page of the portal. It is public and read-only, and needs no authentication. FASTA downloads are queued and run a few at a time; a request that brings its own NCBI API key waits in a separate queue and does not use the daily quota.",
+    "title": "Annotrieve Genes API",
     "version": "1.1.0"
   },
   "openapi": "3.1.0",
   "paths": {
     "/annotations/{annotation_id}/feature-types": {
       "get": {
-        "description": "Feature types in this annotation's gene list, with the number of rows of each.\n\nUse it to see what `/genes` holds beyond genes (alignment records such as `cDNA_match`), and\npass the ones you want as `feature_type`. Never paged.",
+        "description": "Lists the feature types in this annotation's gene list, with the number of rows of each. Use\nit to see what `GET /annotations/{annotation_id}/genes` holds beyond genes (alignment records\nsuch as `cDNA_match`), and pass the ones you want as `feature_type`. The list is never paged.",
         "operationId": "get_annotation_feature_types_annotations__annotation_id__feature_types_get",
         "parameters": [
           {
+            "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
             "in": "path",
             "name": "annotation_id",
             "required": true,
             "schema": {
+              "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
               "title": "Annotation Id",
               "type": "string"
             }
@@ -861,22 +880,24 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Get Annotation Feature Types",
+        "summary": "List the feature types of one annotation's genes",
         "tags": [
-          "annotations"
+          "genes"
         ]
       }
     },
     "/annotations/{annotation_id}/genes": {
       "get": {
-        "description": "Paginated gene cards for one annotation (optional names/curies/prefix filter).",
+        "description": "Lists the genes of one annotation as gene cards, one page at a time. Without a filter it\nlists them all; filter with one of `names` (exact gene names), `curies` (cross-references such as\n`namespace:accession`) or `prefix`. Follow `next_cursor` for the next page.",
         "operationId": "get_annotation_genes_annotations__annotation_id__genes_get",
         "parameters": [
           {
+            "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
             "in": "path",
             "name": "annotation_id",
             "required": true,
             "schema": {
+              "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
               "title": "Annotation Id",
               "type": "string"
             }
@@ -966,11 +987,13 @@
             }
           },
           {
+            "description": "Maximum number of results per page (default 100, at most 200).",
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
               "default": 100,
+              "description": "Maximum number of results per page (default 100, at most 200).",
               "maximum": 200,
               "minimum": 1,
               "title": "Limit",
@@ -978,11 +1001,13 @@
             }
           },
           {
+            "description": "Number of results to skip (at most 10,000); use `cursor` to go deeper.",
             "in": "query",
             "name": "offset",
             "required": false,
             "schema": {
               "default": 0,
+              "description": "Number of results to skip (at most 10,000); use `cursor` to go deeper.",
               "maximum": 10000,
               "minimum": 0,
               "title": "Offset",
@@ -1028,31 +1053,35 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Get Annotation Genes",
+        "summary": "List the genes of one annotation",
         "tags": [
-          "annotations"
+          "genes"
         ]
       }
     },
     "/annotations/{annotation_id}/genes/{local_id}": {
       "get": {
-        "description": "One gene locus card from this annotation's gene corpus shard.",
+        "description": "Returns one gene card from this annotation. Same as `GET /genes/{locus_ref}`, with the\nannotation and the gene in the path.",
         "operationId": "get_annotation_gene_annotations__annotation_id__genes__local_id__get",
         "parameters": [
           {
+            "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
             "in": "path",
             "name": "annotation_id",
             "required": true,
             "schema": {
+              "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
               "title": "Annotation Id",
               "type": "string"
             }
           },
           {
+            "description": "Gene number inside the annotation (the `local_id` of a gene card, or the part of a `locus_ref` after the last `:`).",
             "in": "path",
             "name": "local_id",
             "required": true,
             "schema": {
+              "description": "Gene number inside the annotation (the `local_id` of a gene card, or the part of a `locus_ref` after the last `:`).",
               "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Local Id",
@@ -1080,31 +1109,35 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Get Annotation Gene",
+        "summary": "Get one gene of an annotation",
         "tags": [
-          "annotations"
+          "genes"
         ]
       }
     },
     "/annotations/{annotation_id}/genes/{local_id}/xrefs": {
       "get": {
-        "description": "Paginated xrefs of one gene in this annotation's shard, with a per-namespace summary.",
+        "description": "Lists the cross-references (xrefs) of one gene of this annotation, one page at a time, with a\nsummary per database (namespace). Same as `GET /genes/{locus_ref}/xrefs`, with the annotation and\nthe gene in the path.",
         "operationId": "get_annotation_gene_xrefs_annotations__annotation_id__genes__local_id__xrefs_get",
         "parameters": [
           {
+            "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
             "in": "path",
             "name": "annotation_id",
             "required": true,
             "schema": {
+              "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
               "title": "Annotation Id",
               "type": "string"
             }
           },
           {
+            "description": "Gene number inside the annotation (the `local_id` of a gene card, or the part of a `locus_ref` after the last `:`).",
             "in": "path",
             "name": "local_id",
             "required": true,
             "schema": {
+              "description": "Gene number inside the annotation (the `local_id` of a gene card, or the part of a `locus_ref` after the last `:`).",
               "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Local Id",
@@ -1112,11 +1145,13 @@
             }
           },
           {
+            "description": "Maximum number of results per page (default 100, at most 200).",
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
               "default": 100,
+              "description": "Maximum number of results per page (default 100, at most 200).",
               "maximum": 200,
               "minimum": 1,
               "title": "Limit",
@@ -1124,11 +1159,13 @@
             }
           },
           {
+            "description": "Number of results to skip (at most 10,000); use `cursor` to go deeper.",
             "in": "query",
             "name": "offset",
             "required": false,
             "schema": {
               "default": 0,
+              "description": "Number of results to skip (at most 10,000); use `cursor` to go deeper.",
               "maximum": 10000,
               "minimum": 0,
               "title": "Offset",
@@ -1212,22 +1249,24 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Get Annotation Gene Xrefs",
+        "summary": "List the cross-references of one gene of an annotation",
         "tags": [
-          "annotations"
+          "genes"
         ]
       }
     },
     "/annotations/{annotation_id}/namespaces": {
       "get": {
-        "description": "Namespaces present in this annotation's shard, with the number of distinct accessions.\n\n``results`` lists everything at once (it is never paged): ``limit`` and ``offset`` in the answer\nonly repeat ``total`` and 0, and ``next_cursor`` is always null. Namespaces are the places an\naccession can come from; use one in the accessions route below to browse it. ``symbol`` and\n``alias`` are not databases: they are the two kinds of gene name that ``/hits`` searches.",
+        "description": "Lists the databases (namespaces) that the identifiers of this annotation's genes come from,\nwith the number of distinct accessions of each. The list is never paged. Use one of them in\n`GET /annotations/{annotation_id}/namespaces/{namespace}/accessions` to browse it. `symbol` and\n`alias` are not databases: they are the two kinds of gene name that `GET /hits` searches.",
         "operationId": "get_annotation_namespaces_annotations__annotation_id__namespaces_get",
         "parameters": [
           {
+            "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
             "in": "path",
             "name": "annotation_id",
             "required": true,
             "schema": {
+              "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
               "title": "Annotation Id",
               "type": "string"
             }
@@ -1253,22 +1292,24 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Get Annotation Namespaces",
+        "summary": "List the databases a gene's identifiers come from in one annotation",
         "tags": [
-          "annotations"
+          "genes"
         ]
       }
     },
     "/annotations/{annotation_id}/namespaces/{namespace}/accessions": {
       "get": {
-        "description": "Paginated accessions under one namespace on this annotation's shard.",
+        "description": "Lists the accessions of one database (namespace) in this annotation, one page at a time.\nFilter by prefix with `q` or `prefix`. Follow `next_cursor` for the next page.",
         "operationId": "get_annotation_namespace_accessions_annotations__annotation_id__namespaces__namespace__accessions_get",
         "parameters": [
           {
+            "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
             "in": "path",
             "name": "annotation_id",
             "required": true,
             "schema": {
+              "description": "Annotation identifier, as returned by `GET /hits` and `GET /loci`.",
               "title": "Annotation Id",
               "type": "string"
             }
@@ -1321,11 +1362,13 @@
             }
           },
           {
+            "description": "Maximum number of results per page (default 100, at most 200).",
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
               "default": 100,
+              "description": "Maximum number of results per page (default 100, at most 200).",
               "maximum": 200,
               "minimum": 1,
               "title": "Limit",
@@ -1333,11 +1376,13 @@
             }
           },
           {
+            "description": "Number of results to skip (at most 10,000); use `cursor` to go deeper.",
             "in": "query",
             "name": "offset",
             "required": false,
             "schema": {
               "default": 0,
+              "description": "Number of results to skip (at most 10,000); use `cursor` to go deeper.",
               "maximum": 10000,
               "minimum": 0,
               "title": "Offset",
@@ -1383,15 +1428,15 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Get Annotation Namespace Accessions",
+        "summary": "List the accessions of one database in one annotation",
         "tags": [
-          "annotations"
+          "genes"
         ]
       }
     },
     "/coverage": {
       "get": {
-        "description": "For each taxid: annotations in the index under that clade, those whose GFF carries at least\none gene name, and the same two counts in distinct organisms. Older index builds do not\nrecord which annotations carry names: then ``available`` is false and ``results`` is empty.",
+        "description": "Returns, for each taxid, the annotations in the index under that clade, how many of them carry\nat least one gene name (the ones a name search can reach), and the same two counts in distinct\norganisms. Older index builds do not record which annotations carry names: then `available` is\nfalse and `results` is empty.",
         "operationId": "get_coverage_coverage_get",
         "parameters": [
           {
@@ -1426,7 +1471,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Annotations and organisms per clade, and how many carry gene names",
+        "summary": "Count annotations and organisms per clade",
         "tags": [
           "search"
         ]
@@ -1434,7 +1479,7 @@
     },
     "/distributions": {
       "post": {
-        "description": "Length of each gene (end - start + 1) across annotations, grouped into the clades you give.\n\n``columns`` is a list of ``{id, taxids}``; each column holds the annotations under any of its\ntaxids (no columns: one column with everything). The answer is a compact table like `/hits`:\n``fields`` names the positions of each row, and a row is one (name, column) cell with the\nnumber of annotations that have the gene, how many of them have several copies, the exact\nmean / min / quartiles / max of the per-annotation length, and a 40-bucket histogram over the\nfixed log scale in ``bins``. Cells without the gene are left out; ``columns[].n_annotations``\nis the denominator.\n\nWhen an annotation has several matching genes, its value is their mean length and it is\ncounted in ``n_multi_copy``. Genes that only carry the name as an alias are used only when\nthe annotation has no symbol gene, and never with ``alias=off``.",
+        "description": "Returns how long a gene is across annotations, summarised per clade. The length of a gene is\n`end - start + 1`.\n\n`columns` is a list of `{id, taxids}`; each column holds the annotations under any of its\ntaxids (no columns: one column with everything). The answer is a compact table like `GET /hits`:\n`fields` names the positions of each row, and a row is one (name, column) cell with the\nnumber of annotations that have the gene, how many of them have several copies, the exact\nmean, minimum, quartiles and maximum of the per-annotation length, and a 40-bucket histogram\nover the fixed log scale in `bins`. Cells without the gene are left out; `columns[].n_annotations`\nis the denominator.\n\nWhen an annotation has several matching genes, its value is their mean length and it is\ncounted in `n_multi_copy`. Genes that only carry the name as an alias are used only when\nthe annotation has no symbol gene, and never with `alias=off`.",
         "operationId": "post_distributions_distributions_post",
         "requestBody": {
           "content": {
@@ -1466,7 +1511,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Gene length per annotation, summarised by clade",
+        "summary": "Summarise gene length by clade",
         "tags": [
           "distributions"
         ]
@@ -1474,7 +1519,7 @@
     },
     "/distributions/{taxid}/points": {
       "get": {
-        "description": "One row per annotation under ``taxid`` that has the gene: ``[annotation_id, taxid, length,\ncopies, via]``. ``length`` is the mean when there are several copies (``copies`` > 1); ``via`` is\n0 for symbol genes and 1 when only an alias matched. Same envelope as ``POST /distributions``,\nso a client can draw a clade's cell and its dots from the same fields. Organism, assembly and\nsource are not repeated: join them on ``annotation_id`` from ``/hits``.",
+        "description": "Returns one row per annotation under `taxid` that has the gene, as `[annotation_id, taxid,\nlength, copies, via]`. `length` is the mean when there are several copies (`copies` > 1); `via`\nis 0 for symbol genes and 1 when only an alias matched. It has the same envelope as\n`POST /distributions`, so a client can draw a clade's cell and its dots from the same fields.\nOrganism, assembly and source are not repeated: join them on `annotation_id` from `GET /hits`.",
         "operationId": "get_distribution_points_distributions__taxid__points_get",
         "parameters": [
           {
@@ -1569,7 +1614,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Gene length of every annotation of one clade",
+        "summary": "List gene length for every annotation of one clade",
         "tags": [
           "distributions"
         ]
@@ -1577,7 +1622,7 @@
     },
     "/downloads": {
       "post": {
-        "description": "Queue a CDS, transcript, protein or genomic (whole span with introns) FASTA for the genes of a query or an explicit list.\n\nA few downloads run at once and share the service's NCBI request budget; with your own key\n(header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The\nanswer is `202` with the status; poll `GET /downloads/{id}` and fetch `/fasta` when `state`\nis `done`. An equal request returns the download that exists.",
+        "description": "Queues a FASTA download of CDS, transcript, protein or genomic sequences (the whole span,\nwith introns) for the genes of a query or an explicit list.\n\nA few downloads run at once and share the service's NCBI request budget; with your own key\n(header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The\nanswer is `202` with the status; poll `GET /downloads/{download_id}` and fetch\n`GET /downloads/{download_id}/fasta` when `state` is `done`. An equal request returns the\ndownload that exists. While NCBI is down (see `GET /ncbi/status`) a new download is refused with\n`503` `ncbi_unavailable`. With `dry_run=true` it only counts and estimates.",
         "operationId": "create_download_downloads_post",
         "parameters": [
           {
@@ -1657,7 +1702,7 @@
     },
     "/downloads/quota": {
       "get": {
-        "description": "New downloads used and left in the last 24 hours (an equal request is free), and the\ndownloads of this client that are waiting or running now. `active` and `max_active` are those\non the service's NCBI key; `own_key` those on a key the client brings, which have no daily\nquota.",
+        "description": "Returns the new downloads this client used and has left in the last 24 hours (an equal\nrequest is free), and the downloads of this client that are waiting or running now. `active`\nand `max_active` are those on the service's NCBI key; `own_key` those on a key the client\nbrings, which have no daily quota. `ncbi` is the same status as `GET /ncbi/status`.",
         "operationId": "get_download_quota_downloads_quota_get",
         "responses": {
           "200": {
@@ -1669,7 +1714,7 @@
             "description": "Rolling 24-hour quota of the calling IP."
           }
         },
-        "summary": "Downloads left for this client today",
+        "summary": "Get the downloads left for this client today",
         "tags": [
           "downloads"
         ]
@@ -1677,14 +1722,16 @@
     },
     "/downloads/{download_id}": {
       "delete": {
-        "description": "Takes it out of the queue, stops it if running (at the next batch), or deletes the files.\nOnly the client that asked for it may delete it.",
+        "description": "Takes the download out of the queue, stops it if it is running (at the next batch), or deletes\nits files. Only the client that asked for it may delete it.",
         "operationId": "delete_download_downloads__download_id__delete",
         "parameters": [
           {
+            "description": "Download identifier, as returned by `POST /downloads`.",
             "in": "path",
             "name": "download_id",
             "required": true,
             "schema": {
+              "description": "Download identifier, as returned by `POST /downloads`.",
               "title": "Download Id",
               "type": "string"
             }
@@ -1714,14 +1761,16 @@
         ]
       },
       "get": {
-        "description": "`state` is `queued`, `running`, `done` or `failed`. While waiting, `queue_position` tells how\nmany downloads are ahead; while running, `progress` counts genes. `Retry-After` says when to\nask again.",
+        "description": "Returns the status of a download. `state` is `queued`, `running`, `done` or `failed`. While\nwaiting, `queue_position` tells how many downloads are ahead; while running, `progress` counts\ngenes. The `Retry-After` header says when to ask again.",
         "operationId": "get_download_downloads__download_id__get",
         "parameters": [
           {
+            "description": "Download identifier, as returned by `POST /downloads`.",
             "in": "path",
             "name": "download_id",
             "required": true,
             "schema": {
+              "description": "Download identifier, as returned by `POST /downloads`.",
               "title": "Download Id",
               "type": "string"
             }
@@ -1750,7 +1799,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Status of a download",
+        "summary": "Get the status of a download",
         "tags": [
           "downloads"
         ]
@@ -1758,13 +1807,16 @@
     },
     "/downloads/{download_id}/fasta": {
       "get": {
+        "description": "Returns the gzipped FASTA of a finished download. It answers `409` `download_not_ready`\n(with a `Retry-After` header) while `state` is not `done`, `404` when the download is unknown or\nhas been removed, and the error of the download when `state` is `failed`.",
         "operationId": "get_download_fasta_downloads__download_id__fasta_get",
         "parameters": [
           {
+            "description": "Download identifier, as returned by `POST /downloads`.",
             "in": "path",
             "name": "download_id",
             "required": true,
             "schema": {
+              "description": "Download identifier, as returned by `POST /downloads`.",
               "title": "Download Id",
               "type": "string"
             }
@@ -1834,7 +1886,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "The FASTA (gzip)",
+        "summary": "Download the FASTA of a finished download",
         "tags": [
           "downloads"
         ]
@@ -1842,13 +1894,16 @@
     },
     "/downloads/{download_id}/report": {
       "get": {
+        "description": "Returns a tab-separated table with one row per gene and what happened to it: `ok` (with the\ntranscript used) or `skipped` (with the reason). It starts with `#` lines that describe the\nrequest. It answers `409` while the download is not `done`, like `GET /downloads/{download_id}/fasta`.",
         "operationId": "get_download_report_downloads__download_id__report_get",
         "parameters": [
           {
+            "description": "Download identifier, as returned by `POST /downloads`.",
             "in": "path",
             "name": "download_id",
             "required": true,
             "schema": {
+              "description": "Download identifier, as returned by `POST /downloads`.",
               "title": "Download Id",
               "type": "string"
             }
@@ -1885,7 +1940,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Per-gene outcome table (tsv), after a header of # lines describing the request",
+        "summary": "Download the per-gene report of a finished download",
         "tags": [
           "downloads"
         ]
@@ -1893,14 +1948,16 @@
     },
     "/genes/{locus_ref}": {
       "get": {
-        "description": "One gene card by its `locus_ref` (`annotation_id:local_id`, as returned by `/loci`).",
+        "description": "Returns one gene card, found by its `locus_ref`. Same as\n`GET /annotations/{annotation_id}/genes/{local_id}`, with the reference in one path segment.",
         "operationId": "get_gene_by_locus_ref_genes__locus_ref__get",
         "parameters": [
           {
+            "description": "Gene reference in the form `annotation_id:local_id`, as returned by `GET /loci`.",
             "in": "path",
             "name": "locus_ref",
             "required": true,
             "schema": {
+              "description": "Gene reference in the form `annotation_id:local_id`, as returned by `GET /loci`.",
               "title": "Locus Ref",
               "type": "string"
             }
@@ -1926,22 +1983,24 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Get Gene By Locus Ref",
+        "summary": "Get one gene by its locus reference",
         "tags": [
-          "annotations"
+          "genes"
         ]
       }
     },
     "/genes/{locus_ref}/transcripts": {
       "get": {
-        "description": "Every transcript of one gene (`annotation_id:local_id`) with its metrics, and which one\nthe preset would select.",
+        "description": "Returns every transcript of one gene with its metrics, and which one the `transcript`\npreset would select.",
         "operationId": "get_gene_transcripts_genes__locus_ref__transcripts_get",
         "parameters": [
           {
+            "description": "Gene reference in the form `annotation_id:local_id`, as returned by `GET /loci`.",
             "in": "path",
             "name": "locus_ref",
             "required": true,
             "schema": {
+              "description": "Gene reference in the form `annotation_id:local_id`, as returned by `GET /loci`.",
               "title": "Locus Ref",
               "type": "string"
             }
@@ -1998,7 +2057,7 @@
             "description": "Error: `detail` is `{code, message, ...}`."
           }
         },
-        "summary": "Transcripts of one gene",
+        "summary": "List the transcripts of one gene",
         "tags": [
           "downloads"
         ]
@@ -2006,24 +2065,28 @@
     },
     "/genes/{locus_ref}/xrefs": {
       "get": {
-        "description": "Cross-references of one gene by its `locus_ref`; same answer as the nested route.",
+        "description": "Lists the cross-references (xrefs) of one gene, found by its `locus_ref`. Same answer as\n`GET /annotations/{annotation_id}/genes/{local_id}/xrefs`.",
         "operationId": "get_gene_xrefs_by_locus_ref_genes__locus_ref__xrefs_get",
         "parameters": [
           {
+            "description": "Gene reference in the form `annotation_id:local_id`, as returned by `GET /loci`.",
             "in": "path",
             "name": "locus_ref",
             "required": true,
             "schema": {
+              "description": "Gene reference in the form `annotation_id:local_id`, as returned by `GET /loci`.",
               "title": "Locus Ref",
               "type": "string"
             }
           },
           {
+            "description": "Maximum number of results per page (default 100, at most 200).",
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
               "default": 100,
+              "description": "Maximum number of results per page (default 100, at most 200).",
               "maximum": 200,
               "minimum": 1,
               "title": "Limit",
@@ -2031,11 +2094,13 @@
             }
           },
           {
+            "description": "Number of results to skip (at most 10,000); use `cursor` to go deeper.",
             "in": "query",
             "name": "offset",
             "required": false,
             "schema": {
               "default": 0,
+              "description": "Number of results to skip (at most 10,000); use `cursor` to go deeper.",
               "maximum": 10000,
               "minimum": 0,
               "title": "Offset",
@@ -2119,43 +2184,27 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Get Gene Xrefs By Locus Ref",
+        "summary": "List the cross-references of one gene by its locus reference",
         "tags": [
-          "annotations"
-        ]
-      }
-    },
-    "/health": {
-      "get": {
-        "operationId": "health_health_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Health",
-        "tags": [
-          "system"
+          "genes"
         ]
       }
     },
     "/hits": {
       "get": {
-        "description": "Presence search by exact gene symbol/synonym names.\n\n``shape=compact``: ``terms``, ``fields``/``rows`` with ``matched`` (term indices).\n``shape=records``: one object per annotation with ``n_matched``, ``n_terms``, ``missing`` and\n``download_url``. Both carry ``facets`` (annotation counts per source, before the ``sources``\nfilter is applied). Each annotation also says whether its assembly is the species' reference\ngenome (NCBI ``refseq_category`` = \"reference genome\"): the last field, ``is_reference_genome``,\ntrue or false (null on an index built before the field existed).\n\nThe answer is never paged: it always lists every matching annotation (at most one row per\nannotation, so about 18,000 rows or 9 MB in the worst case). A key named ``rows`` is a list of\narrays described by ``fields``; a key named ``results`` is a list of objects. ``shape`` in the\nanswer says which one you got.",
+        "description": "Returns the annotations that contain the gene names you give. A name matches a gene by its\nsymbol or its synonyms (aliases). A trailing `*` makes a prefix term such as `hox*`: the server\nexpands it into names (at most 5,000 per prefix) and `terms` echoes the result, with `n_names`\n(how many names it expanded to) and `truncated` (true when only the first 200 are listed).\n`GET /names` lists all of them, in pages.\n\nWith `shape=compact` (default) the answer is a table: `terms` lists the names as the server\nresolved them, `fields` names the columns and `rows` has one array per annotation, with the\nindexes of the matched terms. With `shape=records` it is a list of objects (`results`) with\n`n_matched`, `n_terms`, `missing` and `download_url`. Both carry `facets`, the number of\nannotations per source before the `sources` filter is applied.\n\nEach annotation also says whether its assembly is the species' reference genome (NCBI\n`refseq_category` is \"reference genome\"): the last field, `is_reference_genome`, is `true` or\n`false`, and `null` while the index was built before the field existed.\n\nThe answer is never paged: it lists every matching annotation, at most one row each (about\n18,000 rows or 9 MB in the worst case).",
         "operationId": "get_hits_hits_get",
         "parameters": [
           {
-            "description": "Comma-separated gene names (symbol\u222aalias); a trailing * makes a prefix term (seleno*, at least 3 characters, expanded server-side and echoed in `terms`).",
+            "description": "Comma-separated gene names, each matched by symbol or synonym; a trailing `*` makes a prefix term (`seleno*`, at least 3 characters, expanded by the server and echoed in `terms`).",
             "in": "query",
             "name": "names",
             "required": true,
             "schema": {
-              "description": "Comma-separated gene names (symbol\u222aalias); a trailing * makes a prefix term (seleno*, at least 3 characters, expanded server-side and echoed in `terms`).",
+              "description": "Comma-separated gene names, each matched by symbol or synonym; a trailing `*` makes a prefix term (`seleno*`, at least 3 characters, expanded by the server and echoed in `terms`).",
+              "examples": [
+                "TP53,BRCA1"
+              ],
               "title": "Names",
               "type": "string"
             }
@@ -2296,13 +2345,13 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Get Hits",
+        "summary": "Find annotations that contain gene names",
         "tags": [
           "search"
         ]
       },
       "post": {
-        "description": "Presence search for a larger name list (JSON body). Prefer GET when \u2264200.",
+        "description": "Same as `GET /hits`, with the gene names and filters in a JSON body instead of the query\nstring. Use it when the list is longer than about 200 names, which would make the URL too long.",
         "operationId": "post_hits_hits_post",
         "requestBody": {
           "content": {
@@ -2334,7 +2383,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Post Hits",
+        "summary": "Find annotations that contain gene names (POST)",
         "tags": [
           "search"
         ]
@@ -2342,7 +2391,7 @@
     },
     "/loci": {
       "get": {
-        "description": "Gene coordinates for the matching genes, one row per gene, deterministic order.",
+        "description": "Returns where the genes are: one row per matching gene, in a fixed order, as JSON (paged\nwith `limit` and `cursor`), TSV or NDJSON. It takes the same names and scope filters as\n`GET /hits`. With `dry_run=true` it returns only the counts. An unscoped export above the row\ncap is refused with `413` `export_too_large`: narrow the filters or set `limit`.",
         "operationId": "get_loci_loci_get",
         "parameters": [
           {
@@ -2545,13 +2594,13 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Get Loci",
+        "summary": "Get gene coordinates",
         "tags": [
           "loci"
         ]
       },
       "post": {
-        "description": "Same as GET /loci for longer name lists.",
+        "description": "Same as `GET /loci`, with the filters in a JSON body instead of the query string. Use it\nwhen the list of names is longer than about 200, which would make the URL too long.",
         "operationId": "post_loci_loci_post",
         "requestBody": {
           "content": {
@@ -2583,7 +2632,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Post Loci",
+        "summary": "Get gene coordinates (POST)",
         "tags": [
           "loci"
         ]
@@ -2591,7 +2640,7 @@
     },
     "/names": {
       "get": {
-        "description": "Prefix discovery for building an exact gene-name set.\n\nReturns categorized accessions with taxon-scoped annotation counts.\nUse ``GET|POST /hits`` with the selected exact names to find annotations.",
+        "description": "Expands a prefix (for example `hox`, without `*`, at least 3 characters) into the gene names\nthat start with it, grouped by kind (`exact`, `numbered`, `homeolog`, `pseudogene`, `predicted`,\n`other`). Each name comes with the number of annotations that carry it in the scope you set.\n\nThe answer is one page of names, most annotations first. `total` is the number of names;\nfollow `next_offset` (use it as `offset`) until it is `null`. Use the names you pick with\n`GET /hits`.",
         "operationId": "get_names_names_get",
         "parameters": [
           {
@@ -2722,7 +2771,7 @@
             "description": "names_busy: too many /names requests at once (Retry-After)"
           }
         },
-        "summary": "Get Names",
+        "summary": "Expand a prefix into gene names",
         "tags": [
           "search"
         ]
@@ -2730,7 +2779,7 @@
     },
     "/ncbi/status": {
       "get": {
-        "description": "The answer is shared by all workers and at most `NCBI_STATUS_TTL_S` (30 s) old: the first\ncaller after that sends NCBI one tiny request, the others read the stored answer.",
+        "description": "Says whether NCBI, which FASTA downloads need, is answering right now. Searches, gene\ncoordinates and distributions never need NCBI. While the status is `down`, a new `POST /downloads`\nis refused with `503` `ncbi_unavailable`. The answer is at most 30 seconds old and is shared by\nall callers, so it is cheap to poll while a download page is open. `GET /downloads/quota`\ncarries the same status as `ncbi`.",
         "operationId": "get_ncbi_status_ncbi_status_get",
         "responses": {
           "200": {
@@ -2742,15 +2791,15 @@
             "description": "`status` is `ok`, `degraded` (slow, failing now and then, or limiting us), `down` (two probes in a row failed; new downloads are refused with 503 `ncbi_unavailable`) or `unknown` (not checked yet, or checking is switched off). `reason`: `timeout`, `connection`, `server_error`, `rate_limited`, `api_key_rejected` or `bad_response`. `retry_after_s` is when to ask again. Searches never need NCBI."
           }
         },
-        "summary": "Is NCBI answering? (what downloads need)",
+        "summary": "Check whether NCBI is answering",
         "tags": [
-          "system"
+          "downloads"
         ]
       }
     },
     "/transcripts": {
       "post": {
-        "description": "The candidate transcripts of every gene of the request, with the metrics behind the choice\nand the ones the rule selects. Same body as `POST /downloads`.\n\nReads the GFF slices (no network, nothing stored). A client can change the selection and post\nthe resulting ``loci`` to ``/downloads``.",
+        "description": "Returns the candidate transcripts of every gene of the request, with the metrics behind the\nchoice and the ones the rule selects. It takes the same body as `POST /downloads`.\n\nIt reads the GFF slices (no network, nothing stored). A client can change the selection and post\nthe resulting `loci` to `POST /downloads`.",
         "operationId": "list_transcripts_transcripts_post",
         "requestBody": {
           "content": {
@@ -2783,7 +2832,7 @@
             "description": "Error: `detail` is `{code, message, ...}`."
           }
         },
-        "summary": "Which transcripts a request would pick",
+        "summary": "List the transcripts a request would pick",
         "tags": [
           "downloads"
         ]
@@ -2792,33 +2841,30 @@
   },
   "servers": [
     {
-      "url": "."
+      "description": "Production server",
+      "url": "https://genome.crg.es/annotrieve-genes/api/v1"
     }
   ],
   "tags": [
     {
-      "description": "Liveness.",
-      "name": "system"
-    },
-    {
-      "description": "Gene-name discovery and annotation presence.",
+      "description": "Find annotations by gene name: expand a prefix into names, and list the annotations that contain exact names.",
       "name": "search"
     },
     {
-      "description": "Gene coordinates.",
+      "description": "Gene coordinates: one row per gene, as JSON, TSV or NDJSON.",
       "name": "loci"
     },
     {
-      "description": "Gene length per annotation, by clade.",
+      "description": "Gene length per annotation, summarised by clade or as one dot per annotation.",
       "name": "distributions"
     },
     {
-      "description": "Queued FASTA downloads, quota and transcript plans.",
+      "description": "Queued FASTA downloads (CDS, transcript, protein or genomic), the daily quota, whether NCBI is answering, and which transcripts a request would pick.",
       "name": "downloads"
     },
     {
-      "description": "Per-annotation genes and xrefs (legacy).",
-      "name": "annotations"
+      "description": "Gene cards and cross-references (xrefs) of one annotation or one gene.",
+      "name": "genes"
     }
   ]
 }

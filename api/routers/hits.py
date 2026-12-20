@@ -105,15 +105,16 @@ def _gated(**kwargs):
             release_hits_slot()
 
 
-@router.get("/hits")
+@router.get("/hits", summary="Find annotations that contain gene names")
 def get_hits(
     request: Request,
     names: str = Query(
         ...,
         description=(
-            "Comma-separated gene names (symbol∪alias); a trailing * makes a prefix term "
-            "(seleno*, at least 3 characters, expanded server-side and echoed in `terms`)."
+            "Comma-separated gene names, each matched by symbol or synonym; a trailing `*` makes a "
+            "prefix term (`seleno*`, at least 3 characters, expanded by the server and echoed in `terms`)."
         ),
+        examples=["TP53,BRCA1"],
     ),
     include_taxids: str | None = Query(
         None,
@@ -142,19 +143,24 @@ def get_hits(
         "json", description="json | tsv (a table with # provenance lines; implies records)"),
 ):
     """
-    Presence search by exact gene symbol/synonym names.
+    Returns the annotations that contain the gene names you give. A name matches a gene by its
+    symbol or its synonyms (aliases). A trailing `*` makes a prefix term such as `hox*`: the server
+    expands it into names (at most 5,000 per prefix) and `terms` echoes the result, with `n_names`
+    (how many names it expanded to) and `truncated` (true when only the first 200 are listed).
+    `GET /names` lists all of them, in pages.
 
-    ``shape=compact``: ``terms``, ``fields``/``rows`` with ``matched`` (term indices).
-    ``shape=records``: one object per annotation with ``n_matched``, ``n_terms``, ``missing`` and
-    ``download_url``. Both carry ``facets`` (annotation counts per source, before the ``sources``
-    filter is applied). Each annotation also says whether its assembly is the species' reference
-    genome (NCBI ``refseq_category`` = "reference genome"): the last field, ``is_reference_genome``,
-    true or false (null on an index built before the field existed).
+    With `shape=compact` (default) the answer is a table: `terms` lists the names as the server
+    resolved them, `fields` names the columns and `rows` has one array per annotation, with the
+    indexes of the matched terms. With `shape=records` it is a list of objects (`results`) with
+    `n_matched`, `n_terms`, `missing` and `download_url`. Both carry `facets`, the number of
+    annotations per source before the `sources` filter is applied.
 
-    The answer is never paged: it always lists every matching annotation (at most one row per
-    annotation, so about 18,000 rows or 9 MB in the worst case). A key named ``rows`` is a list of
-    arrays described by ``fields``; a key named ``results`` is a list of objects. ``shape`` in the
-    answer says which one you got.
+    Each annotation also says whether its assembly is the species' reference genome (NCBI
+    `refseq_category` is "reference genome"): the last field, `is_reference_genome`, is `true` or
+    `false`, and `null` while the index was built before the field existed.
+
+    The answer is never paged: it lists every matching annotation, at most one row each (about
+    18,000 rows or 9 MB in the worst case).
     """
     reject_unknown_params(request, _GET_PARAMS)
     return _gated(names=names, include_taxids=include_taxids, exclude_taxids=exclude_taxids,
@@ -162,9 +168,10 @@ def get_hits(
                   fmt=format, max_names=MAX_NAMES_GET)
 
 
-@router.post("/hits")
+@router.post("/hits", summary="Find annotations that contain gene names (POST)")
 def post_hits(body: HitsSearchBody):
-    """Presence search for a larger name list (JSON body). Prefer GET when ≤200."""
+    """Same as `GET /hits`, with the gene names and filters in a JSON body instead of the query
+    string. Use it when the list is longer than about 200 names, which would make the URL too long."""
     return _gated(names=body.names, terms=body.terms, include_taxids=body.include_taxids,
                   exclude_taxids=body.exclude_taxids, alias=body.alias, sources=body.sources,
                   min_matched=body.min_matched, shape=body.shape, fmt=body.format,
