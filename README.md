@@ -323,8 +323,7 @@ Downloads that are running go back to the queue; one on a user's own NCBI key fa
 ```bash
 git pull --ff-only origin main
 docker tag annotrieve-genes:latest annotrieve-genes:before-update      # to roll back
-docker compose up -d --build annotrieve-genes-api                      # API only
-docker compose restart annotrieve-genes-nginx                          # finds the new API container
+docker compose up -d --build                                           # api, nginx and sync: nginx has its config baked into its image
 docker compose ps                                                      # the API must say healthy
 curl -s https://genome.crg.es/annotrieve-genes/api/v1/health
 curl -s https://genome.crg.es/annotrieve-genes/api/v1/downloads/quota  # limit, requests_per_s, slots
@@ -333,8 +332,9 @@ curl -s https://genome.crg.es/annotrieve-genes/api/v1/downloads/quota  # limit, 
 - Settings that differ per host live in `.env` (not in git): `NCBI_API_KEY`, `NCBI_RATE_PER_S` (about 27
   for a 30 req/s key), `DOWNLOADS_PER_DAY` (0 = no daily limit), `GENE_CORPUS_UID/GID`.
   A change in `.env` needs `docker compose up -d annotrieve-genes-api` (a restart is not enough).
-- The sync container uses the same image but keeps running the old one until it is recreated:
-  `docker compose up -d annotrieve-genes-sync`, outside the sync window.
+- `docker compose up -d --build` recreates the sync container too: do it outside the sync window and
+  when no sync is running (`docker exec annotrieve-genes-sync python -m gene_corpus.lock --check` exits 0).
+  A plain `docker compose restart annotrieve-genes-nginx` keeps the old nginx config: it only finds a new API container.
 - Roll back: `docker tag annotrieve-genes:before-update annotrieve-genes:latest`, then
   `docker compose up -d --no-build annotrieve-genes-api` (and `git checkout` the old commit if the compose file changed).
 - Client address: the API and the nginx log both use the first `X-Forwarded-For` entry, as Annotrieve does;
