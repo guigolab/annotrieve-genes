@@ -158,10 +158,12 @@ def _manifest_meta(manifest: sqlite3.Connection, key: str) -> str | None:
 
 
 def _select_annotations(manifest: sqlite3.Connection, limit: int | None) -> list[tuple]:
+    # A manifest not yet opened by the new code (open_manifest adds the column) has none.
+    has_cat = any(c[1] == "refseq_category" for c in manifest.execute("PRAGMA table_info(annotation)"))
     sql = ("SELECT ord, annotation_id, taxid, organism_name, assembly_accession, assembly_name, "
            "source_database, release_date, gff_path, shard_fingerprint, sidecar_fingerprint, "
-           "n_name_rows, refseq_category FROM annotation WHERE status='indexed' AND in_catalogue=1 "
-           "ORDER BY ord")
+           f"n_name_rows, {'refseq_category' if has_cat else 'NULL'} FROM annotation "
+           "WHERE status='indexed' AND in_catalogue=1 ORDER BY ord")
     if limit:
         sql += f" LIMIT {int(limit)}"
     return manifest.execute(sql).fetchall()   # one small tuple per annotation (~17k), not gene data

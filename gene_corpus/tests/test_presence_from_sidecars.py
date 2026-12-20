@@ -146,3 +146,18 @@ def test_a_new_reference_flag_is_a_new_data_version(tmp_path):
     m.commit()
     m.close()
     assert predict_data_version(mp) != before
+
+
+def test_a_manifest_without_the_category_column_still_builds(tmp_path):
+    """`serve_build build` reads the manifest read-only: it must not need the column the sync adds."""
+    from gene_corpus.sql.presence_from_sidecars import predict_data_version
+    work = corpus(tmp_path)
+    mp = work / "serve" / "manifest.sqlite"
+    m = sqlite3.connect(mp)
+    m.execute("ALTER TABLE annotation DROP COLUMN refseq_category")
+    m.commit()
+    m.close()
+    assert predict_data_version(mp)
+    build(work, tmp_path)
+    assert {v for (v,) in sqlite3.connect(tmp_path / "presence.sqlite").execute(
+        "SELECT is_reference FROM annotation")} == {0}

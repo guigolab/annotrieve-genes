@@ -22,12 +22,14 @@ from __future__ import annotations
 import csv
 import sqlite3
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 DEFAULT_API_BASE = "https://genome.crg.es/annotrieve/api/v0"
-REPORT_FIELDS = "release_date,taxon_lineage,assembly_refseq_category"
+_CATEGORY_FIELD = "assembly_refseq_category"
+REPORT_FIELDS = f"release_date,taxon_lineage,{_CATEGORY_FIELD}"
 REQUIRED_COLUMNS = (
     "annotation_id", "assembly_accession", "assembly_name", "organism_name", "taxid",
     "database", "provider", "release_date", "taxon_lineage",
@@ -63,7 +65,7 @@ META_LOADED_AT = "catalogue_loaded_at"
 META_ROWS = "catalogue_rows"
 # Columns compared between two reports to count ``changed`` annotations.
 _COMPARED = ("assembly_accession", "assembly_name", "organism_name", "taxid", "database",
-             "provider", "bgzip_path", "release_date", "taxon_lineage", "assembly_refseq_category")
+             "provider", "bgzip_path", "release_date", "taxon_lineage")
 _SAMPLE = 20
 
 
@@ -99,6 +101,12 @@ def fetch_report_lines(url: str, *, timeout: float = 120.0) -> Iterator[str]:
                 raise CatalogueError(f"the response ended {resp.length:,} bytes short")
             if rest:
                 yield rest.decode("utf-8").rstrip("\r")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 422) and f",{_CATEGORY_FIELD}" in url:
+            # An Annotrieve without the column (rolled back): load the rest, keep the stored flags.
+            yield from fetch_report_lines(url.replace(f",{_CATEGORY_FIELD}", ""), timeout=timeout)
+            return
+        raise CatalogueError(f"cannot fetch {url}: {exc}") from exc
     except Exception as exc:
         raise CatalogueError(f"cannot fetch {url}: {exc}") from exc
 
@@ -163,9 +171,9 @@ def load_catalogue(conn: sqlite3.Connection, lines: Iterable[str], *,
     if missing:
         raise CatalogueError(f"report lacks columns {missing}; got {header}")
 
-    def col(row: list[str], name: str) -> str:
+    def col(row: list[str], name: str, default: str | None = "") -> str | None:
         i = index.get(name)                   # source_url and bgzip_path are optional
-        return row[i] if i is not None and i < len(row) else ""
+        return row[i] if i is not None and i < len(row) else default
 
     try:
         if files_root:
@@ -205,7 +213,7 @@ def _load(conn, reader, n_cols: int, col) -> CatalogueStats:
             col(row, "database"), col(row, "provider"),
             col(row, "source_url"), col(row, "bgzip_path"),
             col(row, "release_date"), col(row, "taxon_lineage"),
-            col(row, "assembly_refseq_category"),
+            col(row, "assembly_refseq_category", None),   # None: the report has no such column
         ))
         if len(batch) >= _BATCH:
             conn.executemany("INSERT INTO catalogue VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", batch)
@@ -271,6 +279,8 @@ def apply_catalogue(conn: sqlite3.Connection, stats: CatalogueStats | None = Non
         return (f"(SELECT NULLIF(c.{column}, '') FROM catalogue c "
                 f"WHERE c.annotation_id = annotation.annotation_id)")
 
+    raw_cat = ("(SELECT c.assembly_refseq_category FROM catalogue c "
+               "WHERE c.annotation_id = annotation.annotation_id)")
     gff = (f"(SELECT ? || '/' || ltrim(c.bgzip_path, '/') FROM catalogue c "
            f"WHERE c.annotation_id = annotation.annotation_id AND c.bgzip_path != '')")
     conn.execute(
@@ -281,7 +291,8 @@ def apply_catalogue(conn: sqlite3.Connection, stats: CatalogueStats | None = Non
             taxid              = COALESCE({cat('taxid')}, taxid),
             organism_name      = COALESCE({cat('organism_name')}, organism_name),
             assembly_accession = COALESCE({cat('assembly_accession')}, assembly_accession),
-            refseq_category    = {cat('assembly_refseq_category')},
+            refseq_category    = CASE WHEN {raw_cat} IS NULL THEN refseq_category
+                                 ELSE NULLIF({raw_cat}, '') END,
             gff_path           = CASE WHEN ? = '' THEN gff_path ELSE COALESCE({gff}, gff_path) END
         WHERE in_catalogue = 1
         """,

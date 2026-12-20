@@ -291,9 +291,58 @@ def test_the_reference_genome_category_follows_the_report(tmp_path):
     # the assembly stops being a reference: the report wins, the old value is not kept
     load_catalogue(conn, [head, _with_category(row("a1"), ""), _with_category(row("a2"), "")])
     assert {c for (c,) in conn.execute("SELECT refseq_category FROM annotation")} == {None}
-    # a report without the column (an older Annotrieve) still loads
+    # a report without the column (an older Annotrieve) still loads and keeps what is stored
+    load_catalogue(conn, [head, _with_category(row("a1"), "reference genome"), _with_category(row("a2"), "")])
     st = load_catalogue(conn, [HEADER, row("a1"), row("a2")])
     assert st.rows == 2
+    assert dict(conn.execute("SELECT annotation_id, refseq_category FROM annotation")) == {
+        "a1": "reference genome", "a2": None}
+
+
+def test_a_category_only_change_is_not_a_changed_annotation(tmp_path):
+    conn = manifest_with(tmp_path, "a1")
+    head = HEADER + "\tassembly_refseq_category"
+    load_catalogue(conn, [head, _with_category(row("a1"), "")])
+    st = load_catalogue(conn, [head, _with_category(row("a1"), "reference genome")])
+    assert st.changed == 0          # the first sync after the column exists must not report all rows
+    assert conn.execute("SELECT refseq_category FROM annotation").fetchone()[0] == "reference genome"
+
+
+def test_an_annotrieve_without_the_category_column_is_still_read(tmp_path):
+    """Annotrieve rolled back to a version that refuses the column: the report is read without it."""
+    import http.server
+    import threading
+    from gene_corpus.sql.catalogue import fetch_report_lines, report_url
+
+    body = (HEADER + "\n" + row("a1") + "\n").encode()
+    asked: list[str] = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            asked.append(self.path)
+            if "assembly_refseq_category" in self.path:
+                self.send_response(400)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=lambda: [srv.handle_request() for _ in range(2)], daemon=True).start()
+    try:
+        lines = list(fetch_report_lines(report_url(f"http://127.0.0.1:{srv.server_port}"), timeout=5))
+    finally:
+        srv.server_close()
+    assert lines == body.decode().split("\n")[:-1]
+    assert "assembly_refseq_category" in asked[0] and "assembly_refseq_category" not in asked[1]
 
 
 def test_an_old_manifest_gets_the_report_columns_too(tmp_path):
