@@ -177,7 +177,7 @@ class GeneResolver:
             return res.fail("transcript_not_found", f"transcript {exc.args[0]!r} not found")
         return self._window(res, gene, files)
 
-    def _whole_gene(self, res: Resolved, gene: Gene) -> Resolved:
+    def _whole_gene(self, res: Resolved, gene: Gene) -> None:
         """``genomic`` is the whole gene, start to end as in /loci, one record per gene: no GFF is read
         and no transcript is chosen. The gene becomes one synthetic transcript with a single exon, so
         the strand, the flank and the cut are done as for any other record."""
@@ -197,7 +197,6 @@ class GeneResolver:
             transcript_id=tid, seqid=gene.seqid, start=gene.start, end=gene.end, strand=gene.strand,
             synthetic=True, has_cds=False, has_structure=True,
             lines=[line("mRNA", f"ID={safe}"), line("exon", f"Parent={safe}")])
-        return res
 
     def _window(self, res: Resolved, gene: Gene, files: AnnotationFiles) -> Resolved:
         """Check the chosen transcripts and set the NCBI window that covers them (and the flank)."""
@@ -216,5 +215,8 @@ class GeneResolver:
         if stop - start + 1 > int(settings.SEQUENCES_MAX_WINDOW_BP):
             return res.fail("window_too_large",
                             f"fetch window {stop - start + 1} bp exceeds {settings.SEQUENCES_MAX_WINDOW_BP}")
-        res.window = GenomicWindow(accession=accession, start=start, stop=stop)
+        # genomic is not run through gffread (which writes the plus strand for -u): a gene on the minus
+        # strand is fetched as its reverse complement, which NCBI gives with strand=2.
+        minus = self.action == "genomic" and gene.strand == "-"
+        res.window = GenomicWindow(accession=accession, start=start, stop=stop, strand=2 if minus else 1)
         return res

@@ -9,6 +9,7 @@ class GenomicWindow:
     accession: str
     start: int  # 1-based inclusive
     stop: int  # 1-based inclusive
+    strand: int = 1  # what NCBI efetch returns: 1 = plus strand, 2 = reverse complement of the window
 
     def __post_init__(self) -> None:
         if self.start < 1:
@@ -29,6 +30,7 @@ class CoalescedWindow:
     start: int
     stop: int
     members: tuple[GenomicWindow, ...]
+    strand: int = 1
 
     @property
     def length(self) -> int:
@@ -42,7 +44,7 @@ def coalesce_windows(
     max_merged_bp: int = 1_000_000,
 ) -> list[CoalescedWindow]:
     """
-    Merge windows on the same accession that overlap or are within ``gap_bp``.
+    Merge windows on the same accession and strand that overlap or are within ``gap_bp``.
 
     Merges stop when the combined length would exceed ``max_merged_bp``.
     Result order follows sorted (accession, start, stop).
@@ -54,13 +56,13 @@ def coalesce_windows(
     if max_merged_bp < 1:
         raise ValueError("max_merged_bp must be >= 1")
 
-    by_acc: dict[str, list[GenomicWindow]] = {}
+    by_acc: dict[tuple[str, int], list[GenomicWindow]] = {}
     for w in windows:
-        by_acc.setdefault(w.accession, []).append(w)
+        by_acc.setdefault((w.accession, w.strand), []).append(w)
 
     out: list[CoalescedWindow] = []
-    for accession in sorted(by_acc):
-        ordered = sorted(by_acc[accession], key=lambda w: (w.start, w.stop))
+    for accession, strand in sorted(by_acc):
+        ordered = sorted(by_acc[(accession, strand)], key=lambda w: (w.start, w.stop))
         cur_start = ordered[0].start
         cur_stop = ordered[0].stop
         members: list[GenomicWindow] = [ordered[0]]
@@ -78,6 +80,7 @@ def coalesce_windows(
                         start=cur_start,
                         stop=cur_stop,
                         members=tuple(members),
+                        strand=strand,
                     )
                 )
                 cur_start = w.start
@@ -89,6 +92,7 @@ def coalesce_windows(
                 start=cur_start,
                 stop=cur_stop,
                 members=tuple(members),
+                strand=strand,
             )
         )
     return out

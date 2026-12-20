@@ -464,7 +464,7 @@ class NcbiEutilsClient:
             return "api_key_rejected"
         return None if r.status_code == 200 and (r.text or "").lstrip().startswith(">") else "bad_response"
 
-    def _params(self, accession: str, start: int, stop: int) -> dict[str, str | int]:
+    def _params(self, accession: str, start: int, stop: int, strand: int = 1) -> dict[str, str | int]:
         params: dict[str, str | int] = {
             "db": "nuccore",
             "id": accession,
@@ -472,7 +472,7 @@ class NcbiEutilsClient:
             "retmode": "text",
             "seq_start": start,
             "seq_stop": stop,
-            "strand": 1,
+            "strand": strand,
             "tool": self._tool,
             "email": self._email,
         }
@@ -499,7 +499,8 @@ class NcbiEutilsClient:
         allow_truncation: bool = False,
     ) -> FastaSlice:
         """
-        Fetch ``[start, stop]`` (1-based, plus strand) for ``accession``.
+        Fetch ``[start, stop]`` (1-based) for ``accession``: the plus strand, or with ``window.strand == 2``
+        the reverse complement of it (NCBI does it).
 
         When ``allow_truncation`` is False, a short sequence raises
         ``ncbi_sequence_truncated``. Callers that expect chromosome-end
@@ -514,7 +515,7 @@ class NcbiEutilsClient:
                 accession=accession,
             )
         expected = window.length
-        key = (accession, window.start, window.stop)
+        key = (accession, window.start, window.stop, window.strand)
         cached = self._cache.get(key)
         if cached is not None:
             return FastaSlice(
@@ -525,7 +526,7 @@ class NcbiEutilsClient:
                 expected_length=expected,
             )
 
-        params = self._params(accession, window.start, window.stop)
+        params = self._params(accession, window.start, window.stop, window.strand)
 
         try:
             text = self._request_with_retries(params, accession=accession)

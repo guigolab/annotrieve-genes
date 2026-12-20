@@ -83,6 +83,12 @@ def _defline(res: Resolved, tid: str, buffer_bp: int) -> str:
                      _clean(g.annotation_id), _clean(tid))) + tail
 
 
+def _fasta_record(header: str, sequence: str, width: int = 70) -> bytes:
+    """``>header`` and the sequence in lines of ``width`` (as gffread writes them)."""
+    lines = [sequence[i:i + width] for i in range(0, len(sequence), width)]
+    return (">" + header + "\n" + "\n".join(lines) + "\n").encode()
+
+
 def _fatal(reason: str, message: str, locus_ref: str, **extra) -> SeqError:
     return SeqError(reason, message or reason, status=_STATUS_BY_REASON.get(reason, 422),
                     locus_ref=locus_ref, **extra)
@@ -92,7 +98,7 @@ def _submit_windows(windows: list[GenomicWindow], pool: ThreadPoolExecutor,
                     client: NcbiEutilsClient
                     ) -> tuple[dict[GenomicWindow, CoalescedWindow], dict[tuple, Future]]:
     """Queue the NCBI requests of one batch on the download's pool and return at once:
-    ({window: the merged window that covers it}, {(accession, start, stop): future}).
+    ({window: the merged window that covers it}, {(accession, start, stop, strand): future}).
     Merging is per batch; the future gives the sequence or the ``NcbiError``."""
     coalesced = coalesce_windows(
         windows, gap_bp=int(settings.SEQUENCES_COALESCE_GAP_BP),
@@ -102,17 +108,19 @@ def _submit_windows(windows: list[GenomicWindow], pool: ThreadPoolExecutor,
     def one(cw: CoalescedWindow) -> "str | NcbiError":
         try:
             return client.fetch_window(
-                GenomicWindow(cw.accession, cw.start, cw.stop), allow_truncation=True).sequence
+                GenomicWindow(cw.accession, cw.start, cw.stop, cw.strand),
+                allow_truncation=True).sequence
         except NcbiError as exc:
             return exc
 
-    return parent, {(cw.accession, cw.start, cw.stop): pool.submit(one, cw) for cw in coalesced}
+    return parent, {(cw.accession, cw.start, cw.stop, cw.strand): pool.submit(one, cw)
+                    for cw in coalesced}
 
 
 def _collect(futures: dict[tuple, Future], deadline: float, client: NcbiEutilsClient,
-             check: Check) -> dict[tuple[str, int, int], "str | NcbiError"]:
+             check: Check) -> dict[tuple[str, int, int, int], "str | NcbiError"]:
     """The results of ``_submit_windows`` (waits for them, in order)."""
-    fetched: dict[tuple[str, int, int], str | NcbiError] = {}
+    fetched: dict[tuple[str, int, int, int], str | NcbiError] = {}
     for key, future in futures.items():
         value = future.result()
         check()
@@ -133,7 +141,7 @@ def _cut(res: Resolved, parent: CoalescedWindow, fetched, buffer_bp: int
          ) -> tuple[GenomicWindow, str] | tuple[str, str]:
     """(window, sequence) for one gene, or (reason, message) when NCBI data is unusable."""
     w = res.window
-    value = fetched[(parent.accession, parent.start, parent.stop)]
+    value = fetched[(parent.accession, parent.start, parent.stop, parent.strand)]
     if isinstance(value, NcbiError):
         code = value.code if value.code in ("ncbi_sequence_not_found", "ncbi_timeout") else "ncbi_error"
         return code, str(value)
@@ -141,8 +149,12 @@ def _cut(res: Resolved, parent: CoalescedWindow, fetched, buffer_bp: int
     slice_stop = min(w.stop, available_stop)
     if slice_stop < w.start:
         return "ncbi_sequence_truncated", "NCBI sequence does not cover the transcript window"
-    cut = slice_sequence(value, fetched_start=parent.start, slice_start=w.start,
-                         slice_stop=slice_stop)
+    if w.strand == 2:
+        # A reverse-complemented window starts at its highest position and runs down.
+        cut = value[available_stop - slice_stop: available_stop - w.start + 1]
+    else:
+        cut = slice_sequence(value, fetched_start=parent.start, slice_start=w.start,
+                             slice_stop=slice_stop)
     if len(cut) < w.length:
         covered_stop = w.start + len(cut) - 1
         for tid, model in res.models.items():
@@ -151,7 +163,7 @@ def _cut(res: Resolved, parent: CoalescedWindow, fetched, buffer_bp: int
                     f"NCBI sequence truncated inside transcript {tid} (ends at {covered_stop})")
         if buffer_bp <= 0:
             return "ncbi_sequence_truncated", "NCBI sequence truncated without buffer flank"
-    return GenomicWindow(w.accession, w.start, w.start + len(cut) - 1), cut
+    return GenomicWindow(w.accession, w.start, w.start + len(cut) - 1, w.strand), cut
 
 
 @dataclass
@@ -561,6 +573,7 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
                                    status=413)
                 plan: list = []                       # a skip tuple or a _Job, in request order
                 jobs: list[_Job] = []
+                results: dict[str, dict | GffreadError] = {}
                 for ref, gene, res, reason, message in prep.resolved:
                     if reason or res is None:
                         plan.append((ref, gene, reason, message, res))
@@ -573,10 +586,15 @@ def _run_export(req: SeqRequest, items: Iterable[Item], *, out_dir: Path, total:
                     gene_counter += 1
                     job = _Job(ref, gene, res, window, sequence, f"g{gene_counter}",
                                _effective_buffer(res, window, req))
-                    jobs.append(job)
                     plan.append(job)
+                    if req.action is SequenceAction.genomic:
+                        # The whole gene is the NCBI sequence as fetched (already on the gene's strand).
+                        tid = res.chosen[0].transcript_id
+                        results[job.gid] = {tid: (_fasta_record(_defline(res, tid, req.buffer_bp),
+                                                                sequence), len(sequence))}
+                    else:
+                        jobs.append(job)
 
-                results: dict[str, dict | GffreadError] = {}
                 groups = _group_jobs(jobs)
                 if len(groups) <= 1:
                     for g in groups:
