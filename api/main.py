@@ -125,7 +125,7 @@ def create_app() -> FastAPI:
             "gene names (symbols or synonyms) and it tells you which annotations contain them, "
             "where the genes are, how long they are across clades, and gives you their sequences "
             "as FASTA. It also serves per-annotation gene cards and cross-references. It reads the "
-            "same GFF3 annotations as the Annotrieve API (https://genome.crg.es/annotrieve), is "
+            "same GFF3 annotations as the Annotrieve API (base URL https://genome.crg.es/annotrieve/api/v0), is "
             "refreshed every day, and powers the Genes page of the portal. It is public and "
             "read-only, and needs no authentication. FASTA downloads are queued and run a few at a "
             "time; a request that brings its own NCBI API key waits in a separate queue and does "

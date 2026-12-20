@@ -1651,3 +1651,30 @@ def test_genomic_loci_ignore_the_transcript_they_name(seq_client):
         dl(client, {"action": "genomic", "loci": [pinned]}).id        # the same whole gene, the same download
     assert dl(client, {"action": "cds", "loci": [locus]}).id != \
         dl(client, {"action": "cds", "loci": [pinned]}).id            # cds keeps the pin
+
+
+def test_genomic_plan_lists_no_transcripts_and_pins_none(seq_client):
+    client, _ = seq_client
+    plan = client.post("/transcripts", json=TP53 | {"action": "genomic"}).json()
+    assert plan["n_genes"] == 5 and plan["n_skipped"] == 0
+    assert all(g["transcripts"] == [] and g["rule"] == "gene" and g["status"] == "ok" for g in plan["genes"])
+    assert all(entry["transcript_id"] is None for entry in plan["loci"])
+    ref = plan["loci"][0]["locus_ref"]
+    one = client.get(f"/genes/{ref}/transcripts", params={"action": "genomic"}).json()
+    assert one["transcripts"] == [] and one["rule"] == "gene" and one["strand"] == "+"
+    # the selection can be posted back as it is, for genomic and for cds (no pin is made up)
+    assert dl(client, {"action": "genomic", "loci": plan["loci"][:1]}).status_code == 200
+    assert dl(client, {"action": "cds", "loci": plan["loci"][:1]}).status_code == 200
+    # the other actions still list the real transcripts
+    cds = client.get(f"/genes/{ref}/transcripts", params={"action": "cds"}).json()
+    assert [t["transcript_id"] for t in cds["transcripts"]] == ["tx1a", "tx1b"]
+
+
+def test_genomic_plan_leaves_skipped_genes_out_of_the_selection(seq_client, monkeypatch):
+    import settings as settings_mod
+    client, _ = seq_client
+    monkeypatch.setattr(settings_mod.settings, "SEQUENCES_MAX_GENE_SPAN_BP", 10)    # every gene is too long
+    plan = client.post("/transcripts", json=TP53 | {"action": "genomic"}).json()
+    assert plan["n_genes"] == plan["n_skipped"] == 5
+    assert {g["reason"] for g in plan["genes"]} == {"window_too_large"}
+    assert plan["loci"] == []

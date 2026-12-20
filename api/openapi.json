@@ -632,6 +632,7 @@
           },
           "n_candidates": {
             "default": 0,
+            "description": "transcripts the rule chose from; for genomic 1, the whole gene, whose `transcripts` list is empty",
             "title": "N Candidates",
             "type": "integer"
           },
@@ -669,13 +670,20 @@
             "type": "string"
           },
           "transcript_id": {
-            "title": "Transcript Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the transcript to write; null for genomic (the whole gene)",
+            "title": "Transcript Id"
           }
         },
         "required": [
-          "locus_ref",
-          "transcript_id"
+          "locus_ref"
         ],
         "title": "PlanLocus",
         "type": "object"
@@ -840,7 +848,7 @@
     "contact": {
       "email": "emilio.righi@crg.eu"
     },
-    "description": "Annotrieve Genes finds genes across the genome annotations in Annotrieve. Give it gene names (symbols or synonyms) and it tells you which annotations contain them, where the genes are, how long they are across clades, and gives you their sequences as FASTA. It also serves per-annotation gene cards and cross-references. It reads the same GFF3 annotations as the Annotrieve API (https://genome.crg.es/annotrieve), is refreshed every day, and powers the Genes page of the portal. It is public and read-only, and needs no authentication. FASTA downloads are queued and run a few at a time; a request that brings its own NCBI API key waits in a separate queue and does not use the daily quota.",
+    "description": "Annotrieve Genes finds genes across the genome annotations in Annotrieve. Give it gene names (symbols or synonyms) and it tells you which annotations contain them, where the genes are, how long they are across clades, and gives you their sequences as FASTA. It also serves per-annotation gene cards and cross-references. It reads the same GFF3 annotations as the Annotrieve API (base URL https://genome.crg.es/annotrieve/api/v0), is refreshed every day, and powers the Genes page of the portal. It is public and read-only, and needs no authentication. FASTA downloads are queued and run a few at a time; a request that brings its own NCBI API key waits in a separate queue and does not use the daily quota.",
     "title": "Annotrieve Genes API",
     "version": "1.1.0"
   },
@@ -1994,7 +2002,7 @@
     },
     "/genes/{locus_ref}/transcripts": {
       "get": {
-        "description": "Returns every transcript of one gene with its metrics, and which one the `transcript`\npreset would select. For `genomic` it gives one entry, the whole gene (its gene ID as\n`transcript_id`; the coding and UTR numbers do not apply).",
+        "description": "Returns every transcript of one gene with its metrics, and which one the `transcript`\npreset would select. For `genomic` the list is empty: the whole gene is written, so no\ntranscript is picked (`rule` is `gene`).",
         "operationId": "get_gene_transcripts_genes__locus_ref__transcripts_get",
         "parameters": [
           {
@@ -2802,7 +2810,7 @@
     },
     "/transcripts": {
       "post": {
-        "description": "Returns the candidate transcripts of every gene of the request, with the metrics behind the\nchoice and the ones the rule selects. It takes the same body as `POST /downloads`. For `genomic`\neach gene has one entry, the whole gene.\n\nIt reads the GFF slices (no network, nothing stored). A client can change the selection and post\nthe resulting `loci` to `POST /downloads`.",
+        "description": "Returns the candidate transcripts of every gene of the request, with the metrics behind the\nchoice and the ones the rule selects. It takes the same body as `POST /downloads`. For `genomic`\nthe transcript lists are empty and `loci` has no transcript (`transcript_id` is null).\n\nIt reads the GFF slices (no network, nothing stored). A client can change the selection and post\nthe resulting `loci` to `POST /downloads`.",
         "operationId": "list_transcripts_transcripts_post",
         "requestBody": {
           "content": {

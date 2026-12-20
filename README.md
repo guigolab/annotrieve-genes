@@ -270,7 +270,7 @@ Ask for up to **1,000** CDS, transcript or protein sequences. The work runs in *
 | `on_error` | `skip` (default for `query`) or `fail` (default for `loci` and `ids`); skipped genes are listed in the report |
 | `max_genes` | cap for a `query`; over the cap the request is refused, never silently cut |
 
-`POST /transcripts` (and `GET /genes/{locus_ref}/transcripts` for one gene) lists every candidate transcript with its metrics and the one the rule selects, plus a `loci` list ready to post here.
+`POST /transcripts` (and `GET /genes/{locus_ref}/transcripts` for one gene) lists every candidate transcript with its metrics and the one the rule selects, plus a `loci` list ready to post here. For `genomic` no transcript is chosen: each gene has an empty `transcripts` list and its `loci` entry has `transcript_id: null` (a gene that would be skipped is left out of `loci`).
 
 | Step | Request | Answer |
 | --- | --- | --- |

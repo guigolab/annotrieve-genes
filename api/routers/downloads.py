@@ -112,13 +112,14 @@ class PlanGene(BaseModel):
     status: str = Field(description="ok | skipped")
     reason: str = Field("", description="skip reason code when status is skipped")
     message: str = ""
-    n_candidates: int = 0
+    n_candidates: int = Field(
+        0, description="transcripts the rule chose from; for genomic 1, the whole gene, whose `transcripts` list is empty")
     transcripts: list[PlanTranscript] = []
 
 
 class PlanLocus(BaseModel):
     locus_ref: str
-    transcript_id: str
+    transcript_id: str | None = Field(None, description="the transcript to write; null for genomic (the whole gene)")
 
 
 class TranscriptPlan(BaseModel):
@@ -537,6 +538,7 @@ def _plan_genes(src: Source, resolver, genes: list, loci_out: list) -> None:
             res = resolver.resolve(gene)
         except SeqError as exc:
             raise _http(exc) from exc
+        whole_gene = res.rule == "gene"           # genomic: no transcript is listed or picked (a pin is null)
         chosen = {c.transcript_id for c in res.chosen}
         genes.append({
             "locus_ref": ref, "annotation_id": gene.annotation_id, "symbol": gene.symbol,
@@ -544,10 +546,11 @@ def _plan_genes(src: Source, resolver, genes: list, loci_out: list) -> None:
             "seqid": gene.seqid, "start": gene.start, "end": gene.end, "strand": gene.strand,
             "status": "ok" if res.ok else "skipped", "reason": res.reason,
             "message": res.message, "rule": res.rule, "n_candidates": res.n_candidates,
-            "transcripts": [{"transcript_id": c.transcript_id,
-                             "selected": c.transcript_id in chosen, **c.metrics()}
-                            for c in res.candidates]})
-        loci_out += [{"locus_ref": ref, "transcript_id": t} for t in sorted(chosen)]
+            "transcripts": [] if whole_gene else [
+                {"transcript_id": c.transcript_id, "selected": c.transcript_id in chosen, **c.metrics()}
+                for c in res.candidates]})
+        loci_out += [{"locus_ref": ref, "transcript_id": None if whole_gene else t}
+                     for t in sorted(chosen)]
 
 
 @router.post("/transcripts", response_model=TranscriptPlan,
@@ -556,7 +559,7 @@ def _plan_genes(src: Source, resolver, genes: list, loci_out: list) -> None:
 def list_transcripts(body: DownloadBody):
     """Returns the candidate transcripts of every gene of the request, with the metrics behind the
     choice and the ones the rule selects. It takes the same body as `POST /downloads`. For `genomic`
-    each gene has one entry, the whole gene.
+    the transcript lists are empty and `loci` has no transcript (`transcript_id` is null).
 
     It reads the GFF slices (no network, nothing stored). A client can change the selection and post
     the resulting `loci` to `POST /downloads`.
@@ -579,8 +582,8 @@ def get_gene_transcripts(
     transcript: str | None = Query(None, description="selection preset (default `longest`)"),
 ):
     """Returns every transcript of one gene with its metrics, and which one the `transcript`
-    preset would select. For `genomic` it gives one entry, the whole gene (its gene ID as
-    `transcript_id`; the coding and UTR numbers do not apply)."""
+    preset would select. For `genomic` the list is empty: the whole gene is written, so no
+    transcript is picked (`rule` is `gene`)."""
     data: dict[str, Any] = {"action": action, "loci": [locus_ref]}
     if transcript:
         data["transcript"] = transcript
