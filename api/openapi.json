@@ -194,7 +194,7 @@
                 "type": "null"
               }
             ],
-            "description": "cds | transcript | protein | genomic",
+            "description": "cds | transcript | protein | genomic (the whole gene, one record per gene)",
             "title": "Action"
           },
           "buffer_bp": {
@@ -300,7 +300,7 @@
                 "type": "null"
               }
             ],
-            "description": "preset (longest, longest_spliced, longest_cds, shortest_cds, most_exons, fewest_exons, all) or {rank_by, require, keep}",
+            "description": "which transcripts of a gene to write, for cds, transcript and protein (ignored for genomic): preset (longest, longest_spliced, longest_cds, shortest_cds, most_exons, fewest_exons, all) or {rank_by, require, keep}",
             "title": "Transcript"
           }
         },
@@ -1622,7 +1622,7 @@
     },
     "/downloads": {
       "post": {
-        "description": "Queues a FASTA download of CDS, transcript, protein or genomic sequences (the whole span,\nwith introns) for the genes of a query or an explicit list.\n\nA few downloads run at once and share the service's NCBI request budget; with your own key\n(header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The\nanswer is `202` with the status; poll `GET /downloads/{download_id}` and fetch\n`GET /downloads/{download_id}/fasta` when `state` is `done`. An equal request returns the\ndownload that exists. While NCBI is down (see `GET /ncbi/status`) a new download is refused with\n`503` `ncbi_unavailable`. With `dry_run=true` it only counts and estimates.",
+        "description": "Queues a FASTA download of CDS, transcript, protein or genomic sequences for the genes of a\nquery or an explicit list. `genomic` is the whole gene (start to end, introns included), one\nrecord per gene, with the flank `buffer_bp`; the other actions write the transcripts chosen by\n`transcript`.\n\nA few downloads run at once and share the service's NCBI request budget; with your own key\n(header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The\nanswer is `202` with the status; poll `GET /downloads/{download_id}` and fetch\n`GET /downloads/{download_id}/fasta` when `state` is `done`. An equal request returns the\ndownload that exists. While NCBI is down (see `GET /ncbi/status`) a new download is refused with\n`503` `ncbi_unavailable`. With `dry_run=true` it only counts and estimates.",
         "operationId": "create_download_downloads_post",
         "parameters": [
           {

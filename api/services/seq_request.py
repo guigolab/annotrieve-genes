@@ -279,10 +279,15 @@ def parse_request(body: dict) -> SeqRequest:
                    action=action.value, buffer_bp=buffer_bp)
 
     spec = body.get("transcript")
-    try:
-        rule = parse_rule(spec, action.value)
-    except RuleError as exc:
-        raise _bad(str(exc), exc.code, **exc.extra) from exc
+    if action is SequenceAction.genomic:
+        # The whole gene, one record per gene: there is no transcript choice. What a client sends
+        # as `transcript` is ignored, so it does not make a different download.
+        spec, rule = "gene", Rule(name="gene", rank_by=(), keep=1)
+    else:
+        try:
+            rule = parse_rule(spec, action.value)
+        except RuleError as exc:
+            raise _bad(str(exc), exc.code, **exc.extra) from exc
 
     on_error = body.get("on_error") or ("skip" if source == "query" else "fail")
     if on_error not in ON_ERROR:

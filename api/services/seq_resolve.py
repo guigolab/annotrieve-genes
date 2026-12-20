@@ -107,7 +107,8 @@ class GeneResolver:
 
     def resolve(self, gene: Gene) -> Resolved:
         res = Resolved(gene, rule="pinned" if gene.pinned else self.rule.name)
-        if not gene.gene_id:
+        genomic = self.action == "genomic"
+        if not gene.gene_id and not genomic:
             return res.fail("gene_id_missing", "the locus has no source gene id to look up in the GFF")
         try:
             files = self._annotation_files(gene)
@@ -117,7 +118,7 @@ class GeneResolver:
             return res.fail("gff_unavailable", str(exc))
 
         limit_mb = float(settings.SEQUENCES_MAX_INDEX_MB)
-        if limit_mb > 0:
+        if limit_mb > 0 and not genomic:
             try:
                 size_mb = files.csi_path.stat().st_size / 1048576
             except OSError:
@@ -130,6 +131,10 @@ class GeneResolver:
         if span > int(settings.SEQUENCES_MAX_GENE_SPAN_BP):
             return res.fail("window_too_large", f"the gene spans {span} bp; genes over "
                             f"{settings.SEQUENCES_MAX_GENE_SPAN_BP} bp are not read")
+
+        if genomic:
+            self._whole_gene(res, gene)
+            return self._window(res, gene, files)
 
         try:
             region = (gene.start, gene.end)
@@ -170,6 +175,32 @@ class GeneResolver:
                 feats, source_gene_id=gene.gene_id, transcript_ids=[c.transcript_id for c in res.chosen])
         except KeyError as exc:
             return res.fail("transcript_not_found", f"transcript {exc.args[0]!r} not found")
+        return self._window(res, gene, files)
+
+    def _whole_gene(self, res: Resolved, gene: Gene) -> Resolved:
+        """``genomic`` is the whole gene, start to end as in /loci, one record per gene: no GFF is read
+        and no transcript is chosen. The gene becomes one synthetic transcript with a single exon, so
+        the strand, the flank and the cut are done as for any other record."""
+        tid = gene.gene_id or gene.locus_ref
+        res.rule = "gene"
+        res.n_candidates = 1
+        cand = Candidate(transcript_id=tid, synthetic=True, spliced_len=gene.end - gene.start + 1,
+                         cds_len=0, n_exons=1, span=gene.end - gene.start + 1, biotype="", tags=())
+        res.candidates, res.chosen = [cand], [cand]
+        safe = tid.replace(";", "_")
+        span = (str(gene.start), str(gene.end), ".", gene.strand, ".")
+
+        def line(kind: str, attrs: str) -> str:
+            return "\t".join((gene.seqid, "annotrieve", kind, *span, attrs))
+
+        res.models[tid] = TranscriptModel(
+            transcript_id=tid, seqid=gene.seqid, start=gene.start, end=gene.end, strand=gene.strand,
+            synthetic=True, has_cds=False, has_structure=True,
+            lines=[line("mRNA", f"ID={safe}"), line("exon", f"Parent={safe}")])
+        return res
+
+    def _window(self, res: Resolved, gene: Gene, files: AnnotationFiles) -> Resolved:
+        """Check the chosen transcripts and set the NCBI window that covers them (and the flank)."""
         for tid, model in res.models.items():
             if (model.strand or "").strip() not in ("+", "-"):
                 return res.fail("transcript_strand_unknown", f"transcript {tid!r} has no usable strand")

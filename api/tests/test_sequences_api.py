@@ -1597,3 +1597,47 @@ def test_the_example_body_of_the_docs_is_a_valid_request(seq_client):
     [example] = DownloadBody.model_json_schema()["examples"]
     r = estimate(client, example)
     assert r.status_code == 200, r.text
+
+
+def test_genomic_is_the_whole_gene_one_record_per_gene_whatever_transcript_is_sent(seq_client):
+    client, _ = seq_client
+    base = {"query": {"names": ["tp53"], "alias": "off"}, "action": "genomic"}
+    ids, sizes = set(), set()
+    for choice in (None, "longest", "all", "most_exons", {"rank_by": ["span"], "keep": 3}):
+        body = base if choice is None else {**base, "transcript": choice}
+        ids.add(client.post("/downloads", json=body).json()["id"])          # one download, however it is asked
+    assert len(ids) == 1
+    r = dl(client, {**base, "transcript": "all"})
+    assert r.status_code == 200 and r.headers["X-Sequence-Count"] == "5", report(client, r)   # 5 genes, 5 records
+    rows = [ln.split("\t") for ln in report(client, r).strip().splitlines()[1:]]
+    assert {row[5] for row in rows} == {"gene"} and {row[6] for row in rows} == {"1"}   # rule, n_candidates
+    assert len(headers(r.text)) == 5
+    kv = dict(ln[2:].split(": ", 1) for ln in report_raw(client, r).splitlines() if ln.startswith("# ") and ": " in ln)
+    assert kv["transcript_rule"] == "gene"
+
+
+def test_genomic_gene_span_takes_the_flank_and_reads_no_gff(seq_client, monkeypatch):
+    client, _ = seq_client
+    from helpers import gff_slice
+    monkeypatch.setattr(gff_slice, "load_features_from_lines",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("the GFF was read")))
+    import services.seq_resolve as sr
+    monkeypatch.setattr(sr, "load_features_from_lines", gff_slice.load_features_from_lines)
+    plain = dl(client, {"query": {"names": ["tp53"], "alias": "off"}, "action": "genomic"})
+    flank = dl(client, {"query": {"names": ["tp53"], "alias": "off"}, "action": "genomic", "buffer_bp": 10})
+    assert plain.status_code == 200 and flank.status_code == 200
+    assert all("buffer=10" in h for h in headers(flank.text)) and not any("buffer" in h for h in headers(plain.text))
+    assert plain.headers["X-Sequence-Count"] == flank.headers["X-Sequence-Count"] == "5"
+
+
+def test_a_dry_run_says_when_the_sequences_were_not_counted(seq_client, monkeypatch):
+    client, _ = seq_client
+    import settings as settings_mod
+    monkeypatch.setattr(settings_mod.settings, "SEQUENCES_PRECOUNT_MAX_GENES", 2)       # 5 genes are over it
+    several = estimate(client, {**TP53, "transcript": "all"}).json()
+    assert several["n_sequences"] is None and "not counted" in several["note"]
+    assert "2 genes" in several["note"] and str(settings_mod.settings.SEQUENCES_MAX_SEQUENCES) in several["note"]
+    one = estimate(client, TP53).json()                  # one transcript per gene: the count is the gene count
+    assert one["note"] is None
+    monkeypatch.setattr(settings_mod.settings, "SEQUENCES_PRECOUNT_MAX_GENES", 1000)
+    assert estimate(client, {**TP53, "transcript": "all"}).json()["note"] is None      # counted

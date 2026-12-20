@@ -140,7 +140,7 @@ class DownloadBody(BaseModel):
         json_schema_extra={"examples": [
             {"action": "cds", "query": {"names": ["TP53", "BRCA1"], "include_taxids": [9606]}}]})
 
-    action: str | None = Field(None, description="cds | transcript | protein | genomic")
+    action: str | None = Field(None, description="cds | transcript | protein | genomic (the whole gene, one record per gene)")
     query: dict[str, Any] | None = Field(
         None, description="names, include_taxids, exclude_taxids, alias, annotation_ids, "
                           "case_sensitive (same meaning as /loci)")
@@ -157,8 +157,9 @@ class DownloadBody(BaseModel):
             "(`id_not_found`) or several (`id_ambiguous`) is reported per ID, and fails the "
             "request unless `on_error` is `skip`. At most 5000 IDs."))
     transcript: str | dict[str, Any] | None = Field(
-        None, description="preset (longest, longest_spliced, longest_cds, shortest_cds, "
-                          "most_exons, fewest_exons, all) or {rank_by, require, keep}")
+        None, description="which transcripts of a gene to write, for cds, transcript and protein "
+                          "(ignored for genomic): preset (longest, longest_spliced, longest_cds, "
+                          "shortest_cds, most_exons, fewest_exons, all) or {rank_by, require, keep}")
     buffer_bp: int = 0
     include_exon_coords: bool = False
     on_error: str | None = Field(None, description="skip (default for query) | fail (default for loci)")
@@ -223,6 +224,20 @@ def _count_plan(src: Source, req: SeqRequest, counted) -> "PlanCount | None":
         raise
     except SeqError:
         return None
+
+
+def _count_note(req: SeqRequest, counted, plan: "PlanCount | None") -> str | None:
+    """Why the dry run has no sequence count, when that matters (a gene can give several sequences)."""
+    if plan and plan.timed_out:
+        return (f"the sequence count stopped after {settings.SEQUENCES_PRECOUNT_BUDGET_S:g} s; a "
+                "download is still queued and counts as it runs")
+    if (plan is None and counted.complete and req.can_give_several_per_gene
+            and counted.n_genes > int(settings.SEQUENCES_PRECOUNT_MAX_GENES)):
+        return (f"the sequences were not counted: the request has more than "
+                f"{int(settings.SEQUENCES_PRECOUNT_MAX_GENES)} genes and one gene can give several "
+                f"sequences, so the size is unknown; a download over "
+                f"{int(settings.SEQUENCES_MAX_SEQUENCES)} sequences is refused once it has started")
+    return None
 
 
 def _payload(request: Request, rid: str, st: dict) -> dict:
@@ -375,8 +390,10 @@ def create_download(body: DownloadBody, request: Request,
                         description="your own NCBI API key (optional): the download waits in its "
                                     "own queue, uses that key's request budget and no daily quota. "
                                     "Held in memory until the download ends.")):
-    """Queues a FASTA download of CDS, transcript, protein or genomic sequences (the whole span,
-    with introns) for the genes of a query or an explicit list.
+    """Queues a FASTA download of CDS, transcript, protein or genomic sequences for the genes of a
+    query or an explicit list. `genomic` is the whole gene (start to end, introns included), one
+    record per gene, with the flank `buffer_bp`; the other actions write the transcripts chosen by
+    `transcript`.
 
     A few downloads run at once and share the service's NCBI request budget; with your own key
     (header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The
@@ -409,9 +426,7 @@ def create_download(body: DownloadBody, request: Request,
                 "est_bp_upper_bound": counted.bp_upper_bound, "max_genes": req.max_genes,
                 "over_limit": (not counted.complete) or bool(plan and not plan.complete
                                                               and not plan.timed_out),
-                "note": (f"the sequence count stopped after "
-                         f"{settings.SEQUENCES_PRECOUNT_BUDGET_S:g} s; a download is still queued "
-                         "and counts as it runs" if plan and plan.timed_out else None),
+                "note": _count_note(req, counted, plan),
                 "max_sequences": int(settings.SEQUENCES_MAX_SEQUENCES),
                 "cached": bool(status and status["state"] == "done" and _stored_file(rid)),
                 "terms": src.terms(),
