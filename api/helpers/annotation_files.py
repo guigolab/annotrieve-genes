@@ -13,6 +13,7 @@ from settings import annotations_dir, settings
 
 CHROMOSOMES_FILENAME = "chromosomes.json"
 CHR_ALIASES_FILENAME = "chr_aliases.tsv"
+ASSEMBLY_REPORT_FILENAME = "assembly_report.txt"
 
 _ASSEMBLY_RE = re.compile(r"^(GC[AF])_(\d+)(?:\.\d+)?$", re.IGNORECASE)
 
@@ -318,6 +319,59 @@ def _chromosome_accession(index: dict[str, tuple[int, str, str]], names: tuple[s
     raise _MappedWithoutAccession(names[-1])
 
 
+_VERSIONED = re.compile(r"^([A-Za-z]{1,6}_?\d+)\.\d+$")
+_CHR_PREFIX = re.compile(r"^chr_?", re.I)
+
+
+def _normalise_seqid(value: str) -> str:
+    """Case, accession version and a ``chr`` prefix do not count (``chr1`` = ``1``, ``CM000663.2`` = ``CM000663``)."""
+    v = value.strip()
+    m = _VERSIONED.match(v)
+    if m:
+        v = m.group(1)
+    return _CHR_PREFIX.sub("", v).lower()
+
+
+def _report_accession(path: Path, name: str, *, prefer_refseq: bool) -> str | None:
+    """Accession of the sequence called ``name`` in an NCBI ``assembly_report.txt`` (every sequence of the
+    assembly, scaffolds and contigs included, which ``chromosomes.json`` may lack). The name is a sequence
+    name, a GenBank or RefSeq accession or a UCSC name; an exact match wins over one that ignores case,
+    version and ``chr``, and a name that fits several rows gives None. The file is read line by line
+    (memory stays flat); shortcut: one pass per distinct name (the caller caches), an assembly with
+    millions of contigs and many different names would want a per-file index."""
+    want, want_norm = name.strip(), _normalise_seqid(name)
+    exact: dict[int, tuple[str, str]] = {}
+    loose: dict[int, tuple[str, str]] = {}
+    header: list[str] | None = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for idx, line in enumerate(fh):
+            line = line.rstrip("\r\n")
+            if line.startswith("#"):
+                cols = line.lstrip("#").strip().lower().replace(" ", "_").replace("-", "_").replace("/", "_").split("\t")
+                if "sequence_name" in cols and "sequence_role" in cols:
+                    header = cols
+                continue
+            if not header or not line:
+                continue
+            row = {h: ("" if v.strip().lower() in ("", "na", "n/a") else v.strip())
+                   for h, v in zip(header, line.split("\t"))}
+            # Assigned-Molecule names the sequence itself only for an assembled molecule; for a scaffold
+            # it is the parent chromosome, which would make "1" fit every scaffold placed on chromosome 1.
+            idents = [row.get(c, "") for c in ("sequence_name", "genbank_accn", "refseq_accn", "ucsc_style_name")]
+            if row.get("sequence_role", "").lower() == "assembled-molecule":
+                idents.append(row.get("assigned_molecule", ""))
+            accs = (row.get("genbank_accn", ""), row.get("refseq_accn", ""))
+            if any(i == want for i in idents if i):
+                exact[idx] = accs
+            elif any(_normalise_seqid(i) == want_norm for i in idents if i):
+                loose[idx] = accs
+    hits = exact or loose
+    if len(hits) != 1:
+        return None
+    gb, rs = next(iter(hits.values()))
+    return (rs or gb) if prefer_refseq else (gb or rs) or None
+
+
 @lru_cache(maxsize=4096)
 def _resolve_seqid_accession_cached(
     assembly_dir: str,
@@ -356,6 +410,23 @@ def _resolve_seqid_accession_cached(
         if acc:
             return acc
 
+    # Match in the assembly report: it lists every sequence, scaffolds and contigs too.
+    def from_report(name: str) -> str | None:
+        for cand in _candidates(files, ASSEMBLY_REPORT_FILENAME):
+            if not cand.is_file():
+                continue
+            try:
+                acc = _report_accession(cand, name, prefer_refseq=prefer_refseq)
+            except OSError:
+                continue
+            if acc:
+                return acc
+        return None
+
+    acc = from_report(seqid)
+    if acc:
+        return acc
+
     # Match via chr_aliases.tsv → refName → chromosomes.json
     ref_name: str | None = None
     for cand in _aliases_candidates(files):
@@ -379,9 +450,9 @@ def _resolve_seqid_accession_cached(
             acc = _chromosome_accession(index, (ref_name, seqid), prefer_refseq=prefer_refseq)
             if acc:
                 return acc
-        return ref_name
+        return from_report(ref_name) or ref_name
 
-    # No chromosomes/aliases hit — pass the GFF seqid through to NCBI.
+    # No chromosomes/aliases/report hit — pass the GFF seqid through to NCBI.
     return seqid
 
 

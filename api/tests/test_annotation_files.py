@@ -368,3 +368,49 @@ def test_only_a_few_chromosome_files_stay_cached(tmp_path: Path):
         af._load_chromosomes(str(p))
         paths.append(p)
     assert af._load_chromosomes.cache_info().currsize == af._CACHED_FILES
+
+
+_REPORT = (
+    "# Assembly name:  TEST1\n"
+    "# Sequence-Name\tSequence-Role\tAssigned-Molecule\tAssigned-Molecule-Location/Type\t"
+    "GenBank-Accn\tRelationship\tRefSeq-Accn\tAssembly-Unit\tSequence-Length\tUCSC-style-name\n"
+    "1\tassembled-molecule\t1\tChromosome\tCM000001.1\t=\tNC_000001.1\tPrimary Assembly\t1000\tchr1\n"
+    "scaffold_31\tunplaced-scaffold\tna\tna\tGL010058.1\t=\tNW_003573451.1\tPrimary Assembly\t900\tscaffold_31\n"
+    "scaffold_310\tunplaced-scaffold\tna\tna\tGL010334.1\t=\tNW_003573730.1\tPrimary Assembly\t90\tna\n"
+    "pathogen_EmW_scaffold_01\tunplaced-scaffold\tna\tna\tLN902841.1\t<>\tna\tPrimary Assembly\t80\tna\n"
+    "scaffold_9\tunlocalized-scaffold\t1\tChromosome\tKI000009.1\t=\tNW_000009.1\tPrimary Assembly\t70\tna\n"
+)
+
+
+def _files_with_report(tmp_path: Path, source: str, acc: str = "GCA_5"):
+    root = tmp_path / "annotations"
+    gff = _write_gff_pair(root / "9606" / acc / "x.gff.gz")
+    (root / "9606" / acc / "assembly_report.txt").write_text(_REPORT)
+    import settings as settings_mod
+
+    settings_mod.settings.ANNOTATIONS_DIR = str(root)
+    return resolve_annotation_files(taxid=9606, assembly_accession=acc, gff_path=str(gff),
+                                    source_database=source)
+
+
+def test_a_scaffold_that_only_the_assembly_report_lists_is_resolved(tmp_path: Path):
+    """No chromosomes.json, no aliases: the report has every sequence of the assembly."""
+    files = _files_with_report(tmp_path, "Ensembl")
+    assert resolve_seqid_accession(files, "scaffold_31") == "GL010058.1"             # GenBank for Ensembl
+    assert resolve_seqid_accession(files, "pathogen_EmW_scaffold_01") == "LN902841.1"
+    assert resolve_seqid_accession(files, "scaffold_310") == "GL010334.1"            # not scaffold_31
+    assert resolve_seqid_accession(files, "1") == "CM000001.1"                       # a bare number fits the molecule
+    clear_annotation_file_caches()
+    refseq = _files_with_report(tmp_path / "r", "RefSeq")
+    assert resolve_seqid_accession(refseq, "scaffold_31") == "NW_003573451.1"
+    assert resolve_seqid_accession(refseq, "pathogen_EmW_scaffold_01") == "LN902841.1"   # no RefSeq: GenBank
+
+
+def test_the_assembly_report_matches_names_loosely_but_never_guesses(tmp_path: Path):
+    files = _files_with_report(tmp_path, "Ensembl")
+    assert resolve_seqid_accession(files, "chr1") == "CM000001.1"                    # UCSC name
+    assert resolve_seqid_accession(files, "CM000001") == "CM000001.1"                # version ignored
+    assert resolve_seqid_accession(files, "SCAFFOLD_31") == "GL010058.1"             # case ignored
+    assert resolve_seqid_accession(files, "scaffold_99") == "scaffold_99"            # unknown: passed through
+    # "1" also names the parent chromosome of scaffold_9, but a scaffold never answers to it.
+    assert resolve_seqid_accession(files, "1") == "CM000001.1"

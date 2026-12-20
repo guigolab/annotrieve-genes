@@ -176,6 +176,7 @@ def test_404_maps_to_not_found():
     with pytest.raises(NcbiError) as exc:
         client.fetch_window(GenomicWindow("NC_000001.11", 1, 4))
     assert exc.value.code == "ncbi_sequence_not_found"
+    assert str(exc.value) == "sequence name not in NCBI: NC_000001.11"      # not worded as an NCBI fault
     client.close()
 
 

@@ -1551,6 +1551,7 @@ def test_the_report_starts_with_what_was_asked_and_what_came_out(seq_client):
     assert kv["query.alias"] == "off" and kv["query.include_taxids"] == "-"
     assert kv["genes"] == "5" and kv["sequences"] == "5" and kv["skipped_genes"] == "0"
     assert kv["fasta_record"].startswith(">symbol|organism|taxid|assembly|annotation_id|transcript_id")
+    assert "'_'" in kv["fasta_spelling"] and kv["row_key"].startswith("locus_ref identifies a row")
     import json as _json
     assert _json.loads(kv["request_json"])["query"]["names"] == ["tp53"]
     assert all(ln.startswith("# ") for ln in head)

@@ -629,7 +629,7 @@ class NcbiEutilsClient:
             if response.status_code == 404:
                 raise NcbiError(
                     "ncbi_sequence_not_found",
-                    f"NCBI sequence not found: {accession}",
+                    f"sequence name not in NCBI: {accession}",
                     status=502,
                     accession=accession,
                 )
@@ -678,7 +678,7 @@ class NcbiEutilsClient:
                 if "notfound" in compact or "failed" in compact:
                     raise NcbiError(
                         "ncbi_sequence_not_found",
-                        f"NCBI has no sequence for {accession}",
+                        f"sequence name not in NCBI: {accession}",
                         status=502,
                         accession=accession,
                     )

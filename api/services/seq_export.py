@@ -421,6 +421,11 @@ def report_header(req: SeqRequest, *, download_id: str, data_version: str | None
         + (" (" + ", ".join(f"{k} {v}" for k, v in sorted(reasons.items())) + ")" if reasons else ""),
         "fasta_record: >symbol|organism|taxid|assembly|annotation_id|transcript_id "
         "seqid:start-end(strand)" + (" buffer=<flank_bp>" if norm["buffer_bp"] else ""),
+        # '|' separates the fields of a record, so an id that holds one is written with '_' there.
+        "fasta_spelling: in a FASTA record a '|' or a space inside a field is written as '_'; "
+        "the transcript_id column below keeps the spelling of the GFF",
+        "row_key: locus_ref identifies a row; transcript_id may repeat (a gene split in several "
+        "pieces under one transcript id gives records that differ only in their coordinates)",
     ]
     blob = json.dumps(norm, sort_keys=True, separators=(",", ":"))
     lines.append("request_json: " + (blob if len(blob) <= _JSON_MAX_CHARS
