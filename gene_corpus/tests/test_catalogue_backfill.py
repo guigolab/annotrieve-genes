@@ -31,7 +31,7 @@ def tsv(*rows: tuple) -> list[str]:
 
 def test_report_url_has_the_extended_fields():
     assert report_url("https://h/api/v0/") == (
-        "https://h/api/v0/annotations/report?selected_fields=release_date,taxon_lineage")
+        "https://h/api/v0/annotations/report?selected_fields=release_date,taxon_lineage,assembly_refseq_category")
 
 
 def test_load_fills_metadata_flags_and_lineage(tmp_path):

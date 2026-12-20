@@ -22,7 +22,7 @@ from settings import settings
 ALIAS_MODES = ("off", "suggest", "include")
 HITS_FIELDS = [
     "annotation_id", "taxid", "source", "matched", "release_date", "assembly_name",
-    "alias_only", "organism_name", "assembly_accession",
+    "alias_only", "organism_name", "assembly_accession", "is_reference_genome",
 ]
 HITS_SOURCES = {code: {"label": label} for code, label in SOURCES_LEGEND.items()}
 _MAX_VARS = 900
@@ -118,7 +118,8 @@ class AnnStore:
     Everything /hits needs to say about each annotation, loaded once per data version.
 
     ``rec[ord]`` is ``(annotation_id, taxid, source, release_date, assembly_name, organism_name,
-    assembly_accession, gff_path)``; ``rank[ord]`` is the position of its id in sorted order (the tie
+    assembly_accession, gff_path, is_reference_genome)`` (the last is True, False, or None on an
+    index built before the field existed); ``rank[ord]`` is the position of its id in sorted order (the tie
     breaker of the result order). The JSON text of each annotation is written once, the first time
     it is needed, in pieces around the parts that change per request (the matched term lists), so a
     response is mostly string joining.
@@ -131,7 +132,7 @@ class AnnStore:
                 str(r["annotation_id"]), int(r["taxid"]), int(r["source"]),
                 _optional_text(r["release_date"]), _optional_text(r["assembly_name"]),
                 _optional_text(r["organism_name"]), _optional_text(r["assembly_accession"]),
-                r["gff_path"])
+                r["gff_path"], None if r["is_reference"] is None else bool(r["is_reference"]))
         order = sorted(self.rec, key=lambda o: self.rec[o][0])
         self.rank = {o: i for i, o in enumerate(order)}
         self._compact: dict[int, tuple[str, str, str]] = {}
@@ -140,19 +141,20 @@ class AnnStore:
     def compact_pieces(self, o: int) -> tuple[str, str, str]:
         pieces = self._compact.get(o)
         if pieces is None:
-            aid, taxid, source, date, asm, org, acc, _gff = self.rec[o]
+            aid, taxid, source, date, asm, org, acc, _gff, ref = self.rec[o]
             pieces = (f"[{_j(aid)},{taxid},{source},", f",{_j(date)},{_j(asm)},",
-                      f",{_j(org)},{_j(acc)}]")
+                      f",{_j(org)},{_j(acc)},{_j(ref)}]")
             self._compact[o] = pieces
         return pieces
 
     def record_pieces(self, o: int) -> tuple[str, str]:
         pieces = self._records.get(o)
         if pieces is None:
-            aid, taxid, source, date, asm, org, acc, gff = self.rec[o]
+            aid, taxid, source, date, asm, org, acc, gff, ref = self.rec[o]
             pieces = (
                 f'{{"annotation_id":{_j(aid)},"organism_name":{_j(org)},"taxid":{taxid},'
                 f'"assembly_accession":{_j(acc)},"assembly_name":{_j(asm)},'
+                f'"is_reference_genome":{_j(ref)},'
                 f'"source":{_j(SOURCE_LABELS.get(source))},"release_date":{_j(date)},"n_matched":',
                 f',"download_url":{_j(download_url(gff))}}}')
             self._records[o] = pieces
@@ -192,9 +194,13 @@ def ann_store(reader) -> AnnStore:
         with _STORE_LOCK:
             store = entry.get("store")
             if store is None:
+                # An index built before is_reference_genome existed has no such column.
+                has_ref = any(c[1] == "is_reference"
+                              for c in reader.conn.execute("PRAGMA table_info(annotation)"))
                 store = AnnStore(reader.conn.execute(
                     "SELECT ord, annotation_id, taxid, organism_name, assembly_accession, "
-                    "assembly_name, source, release_date, gff_path FROM annotation"))
+                    "assembly_name, source, release_date, gff_path, "
+                    f"{'is_reference' if has_ref else 'NULL AS is_reference'} FROM annotation"))
                 entry["store"] = store
     return store
 
@@ -299,12 +305,12 @@ def _search(
 
 def _record(h: _Search, o: int) -> dict:
     """One ``shape=records`` result (built when it is written, never all at once for TSV)."""
-    aid, taxid, source, date, asm, org, acc, gff = h.store.rec[o]
+    aid, taxid, source, date, asm, org, acc, gff, ref = h.store.rec[o]
     matched = sorted(h.ann_matched.get(o, []))
     matched_set = set(matched)
     return {
         "annotation_id": aid, "organism_name": org, "taxid": taxid,
-        "assembly_accession": acc, "assembly_name": asm,
+        "assembly_accession": acc, "assembly_name": asm, "is_reference_genome": ref,
         "source": SOURCE_LABELS.get(source), "release_date": date,
         "n_matched": len(matched), "n_terms": h.n_terms, "matched": matched,
         "alias_only": sorted(h.ann_alias.get(o, [])),
@@ -359,9 +365,9 @@ def list_name_hits_presence(
                 "results": results}
     rows = []
     for o in h.ords:
-        aid, taxid, source, date, asm, org, acc, _gff = rec[o]
+        aid, taxid, source, date, asm, org, acc, _gff, ref = rec[o]
         rows.append([aid, taxid, source, sorted(h.ann_matched.get(o, [])), date, asm,
-                     sorted(h.ann_alias.get(o, [])), org, acc])
+                     sorted(h.ann_alias.get(o, [])), org, acc, ref])
     return {**h.base, "shape": shape, "fields": list(HITS_FIELDS), "total": len(rows),
             "facets": h.facets, "rows": rows}
 

@@ -27,7 +27,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 DEFAULT_API_BASE = "https://genome.crg.es/annotrieve/api/v0"
-REPORT_FIELDS = "release_date,taxon_lineage"
+REPORT_FIELDS = "release_date,taxon_lineage,assembly_refseq_category"
 REQUIRED_COLUMNS = (
     "annotation_id", "assembly_accession", "assembly_name", "organism_name", "taxid",
     "database", "provider", "release_date", "taxon_lineage",
@@ -63,7 +63,7 @@ META_LOADED_AT = "catalogue_loaded_at"
 META_ROWS = "catalogue_rows"
 # Columns compared between two reports to count ``changed`` annotations.
 _COMPARED = ("assembly_accession", "assembly_name", "organism_name", "taxid", "database",
-             "provider", "bgzip_path", "release_date", "taxon_lineage")
+             "provider", "bgzip_path", "release_date", "taxon_lineage", "assembly_refseq_category")
 _SAMPLE = 20
 
 
@@ -205,12 +205,13 @@ def _load(conn, reader, n_cols: int, col) -> CatalogueStats:
             col(row, "database"), col(row, "provider"),
             col(row, "source_url"), col(row, "bgzip_path"),
             col(row, "release_date"), col(row, "taxon_lineage"),
+            col(row, "assembly_refseq_category"),
         ))
         if len(batch) >= _BATCH:
-            conn.executemany("INSERT INTO catalogue VALUES (?,?,?,?,?,?,?,?,?,?,?)", batch)
+            conn.executemany("INSERT INTO catalogue VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", batch)
             batch.clear()
     if batch:
-        conn.executemany("INSERT INTO catalogue VALUES (?,?,?,?,?,?,?,?,?,?,?)", batch)
+        conn.executemany("INSERT INTO catalogue VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", batch)
     del seen
     if stats.rows == 0:
         raise CatalogueError("report has a header but no rows")
@@ -280,6 +281,7 @@ def apply_catalogue(conn: sqlite3.Connection, stats: CatalogueStats | None = Non
             taxid              = COALESCE({cat('taxid')}, taxid),
             organism_name      = COALESCE({cat('organism_name')}, organism_name),
             assembly_accession = COALESCE({cat('assembly_accession')}, assembly_accession),
+            refseq_category    = {cat('assembly_refseq_category')},
             gff_path           = CASE WHEN ? = '' THEN gff_path ELSE COALESCE({gff}, gff_path) END
         WHERE in_catalogue = 1
         """,

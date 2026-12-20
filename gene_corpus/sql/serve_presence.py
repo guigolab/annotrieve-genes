@@ -24,8 +24,8 @@ from pathlib import Path
 
 #: Bumped when the served files change shape. It is part of ``data_version``, so a build with a
 #: new schema always publishes as a new version instead of overwriting the current one in place.
-#: 2: the ``named`` table (``/coverage``).
-SCHEMA_VERSION = 2
+#: 2: the ``named`` table (``/coverage``). 3: ``annotation.is_reference`` (``/hits``).
+SCHEMA_VERSION = 3
 PAGE_SIZE = 16384
 
 # Must match api/helpers/source_codes.py (1/2/3, else 0).
@@ -43,7 +43,8 @@ CREATE TABLE annotation (
     assembly_name TEXT,
     source INTEGER NOT NULL,
     release_date TEXT,
-    gff_path TEXT
+    gff_path TEXT,
+    is_reference INTEGER NOT NULL DEFAULT 0   -- 1 when the assembly's refseq_category is "reference genome"
 );
 
 CREATE TABLE lineage (

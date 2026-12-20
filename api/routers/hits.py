@@ -147,7 +147,9 @@ def get_hits(
     ``shape=compact``: ``terms``, ``fields``/``rows`` with ``matched`` (term indices).
     ``shape=records``: one object per annotation with ``n_matched``, ``n_terms``, ``missing`` and
     ``download_url``. Both carry ``facets`` (annotation counts per source, before the ``sources``
-    filter is applied).
+    filter is applied). Each annotation also says whether its assembly is the species' reference
+    genome (NCBI ``refseq_category`` = "reference genome"): the last field, ``is_reference_genome``,
+    true or false (null on an index built before the field existed).
 
     The answer is never paged: it always lists every matching annotation (at most one row per
     annotation, so about 18,000 rows or 9 MB in the worst case). A key named ``rows`` is a list of

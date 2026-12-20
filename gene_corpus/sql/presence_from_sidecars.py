@@ -160,7 +160,8 @@ def _manifest_meta(manifest: sqlite3.Connection, key: str) -> str | None:
 def _select_annotations(manifest: sqlite3.Connection, limit: int | None) -> list[tuple]:
     sql = ("SELECT ord, annotation_id, taxid, organism_name, assembly_accession, assembly_name, "
            "source_database, release_date, gff_path, shard_fingerprint, sidecar_fingerprint, "
-           "n_name_rows FROM annotation WHERE status='indexed' AND in_catalogue=1 ORDER BY ord")
+           "n_name_rows, refseq_category FROM annotation WHERE status='indexed' AND in_catalogue=1 "
+           "ORDER BY ord")
     if limit:
         sql += f" LIMIT {int(limit)}"
     return manifest.execute(sql).fetchall()   # one small tuple per annotation (~17k), not gene data
@@ -244,9 +245,10 @@ def build_from_sidecars(
         try:
             out.executemany(
                 "INSERT INTO annotation (ord, annotation_id, taxid, organism_name, "
-                "assembly_accession, assembly_name, source, release_date, gff_path) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                [(r[0], r[1], int(r[2]), r[3], r[4], r[5], _source_code(r[6]), r[7], r[8])
+                "assembly_accession, assembly_name, source, release_date, gff_path, is_reference) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [(r[0], r[1], int(r[2]), r[3], r[4], r[5], _source_code(r[6]), r[7], r[8],
+                  int((r[12] or "").strip().lower() == "reference genome"))
                  for r in rows])
             out.executemany("INSERT INTO named (ord) VALUES (?)", [(r[0],) for r in named])
             lineage_rows = 0

@@ -121,3 +121,28 @@ def test_a_new_schema_is_a_new_data_version(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "SCHEMA_VERSION", mod.SCHEMA_VERSION + 1)
     v_next = build(work, tmp_path, batch=256)["data_version"]
     assert v_now != v_next
+
+
+def test_the_reference_flag_goes_into_the_index(tmp_path):
+    work = corpus(tmp_path)
+    m = sqlite3.connect(work / "serve" / "manifest.sqlite")
+    m.execute("UPDATE annotation SET refseq_category='reference genome' WHERE annotation_id='ann0'")
+    m.execute("UPDATE annotation SET refseq_category='representative genome' WHERE annotation_id='ann1'")
+    m.commit()
+    m.close()
+    build(work, tmp_path)
+    got = dict(sqlite3.connect(tmp_path / "presence.sqlite").execute(
+        "SELECT annotation_id, is_reference FROM annotation"))
+    assert got["ann0"] == 1 and got["ann1"] == 0 and got["ann2"] == 0 and got["nonames"] == 0
+
+
+def test_a_new_reference_flag_is_a_new_data_version(tmp_path):
+    from gene_corpus.sql.presence_from_sidecars import predict_data_version
+    work = corpus(tmp_path)
+    mp = work / "serve" / "manifest.sqlite"
+    before = predict_data_version(mp)
+    m = sqlite3.connect(mp)
+    m.execute("UPDATE annotation SET refseq_category='reference genome' WHERE annotation_id='ann0'")
+    m.commit()
+    m.close()
+    assert predict_data_version(mp) != before

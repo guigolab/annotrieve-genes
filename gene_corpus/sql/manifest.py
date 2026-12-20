@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS annotation (
     source_database TEXT NOT NULL,
     source_provider TEXT,
     release_date TEXT,
+    refseq_category TEXT,           -- the assembly's NCBI refseq_category, from the report
     gff_path TEXT,
     shard_fingerprint TEXT,
     sidecar_fingerprint TEXT,
@@ -90,7 +91,8 @@ CREATE TABLE IF NOT EXISTS catalogue (
     source_url TEXT,
     bgzip_path TEXT,
     release_date TEXT,
-    taxon_lineage TEXT              -- ';'-joined taxids as served by the report
+    taxon_lineage TEXT,             -- ';'-joined taxids as served by the report
+    assembly_refseq_category TEXT
 ) WITHOUT ROWID;
 
 -- The previous report, kept only while a new one is compared with it (then emptied).
@@ -105,7 +107,8 @@ CREATE TABLE IF NOT EXISTS catalogue_prev (
     source_url TEXT,
     bgzip_path TEXT,
     release_date TEXT,
-    taxon_lineage TEXT
+    taxon_lineage TEXT,
+    assembly_refseq_category TEXT
 );
 
 CREATE TABLE IF NOT EXISTS lineage (
@@ -121,7 +124,10 @@ _ADDED_COLUMNS = (
     ("missing_syncs", "INTEGER NOT NULL DEFAULT 0"),
     ("missing_since", "TEXT"),
     ("missing_week", "TEXT"),       # ISO week of the last absence counted (once per week)
+    ("refseq_category", "TEXT"),
 )
+# Same, for the report tables: ``INSERT ... SELECT *`` needs both to have the same columns.
+_ADDED_CATALOGUE_COLUMNS = (("assembly_refseq_category", "TEXT"),)
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -129,6 +135,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for name, decl in _ADDED_COLUMNS:
         if name not in have:
             conn.execute(f"ALTER TABLE annotation ADD COLUMN {name} {decl}")
+    for table in ("catalogue", "catalogue_prev"):
+        have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in _ADDED_CATALOGUE_COLUMNS:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
 def open_manifest(path: str | Path) -> sqlite3.Connection:

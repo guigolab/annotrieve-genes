@@ -2146,7 +2146,7 @@
     },
     "/hits": {
       "get": {
-        "description": "Presence search by exact gene symbol/synonym names.\n\n``shape=compact``: ``terms``, ``fields``/``rows`` with ``matched`` (term indices).\n``shape=records``: one object per annotation with ``n_matched``, ``n_terms``, ``missing`` and\n``download_url``. Both carry ``facets`` (annotation counts per source, before the ``sources``\nfilter is applied).\n\nThe answer is never paged: it always lists every matching annotation (at most one row per\nannotation, so about 18,000 rows or 9 MB in the worst case). A key named ``rows`` is a list of\narrays described by ``fields``; a key named ``results`` is a list of objects. ``shape`` in the\nanswer says which one you got.",
+        "description": "Presence search by exact gene symbol/synonym names.\n\n``shape=compact``: ``terms``, ``fields``/``rows`` with ``matched`` (term indices).\n``shape=records``: one object per annotation with ``n_matched``, ``n_terms``, ``missing`` and\n``download_url``. Both carry ``facets`` (annotation counts per source, before the ``sources``\nfilter is applied). Each annotation also says whether its assembly is the species' reference\ngenome (NCBI ``refseq_category`` = \"reference genome\"): the last field, ``is_reference_genome``,\ntrue or false (null on an index built before the field existed).\n\nThe answer is never paged: it always lists every matching annotation (at most one row per\nannotation, so about 18,000 rows or 9 MB in the worst case). A key named ``rows`` is a list of\narrays described by ``fields``; a key named ``results`` is a list of objects. ``shape`` in the\nanswer says which one you got.",
         "operationId": "get_hits_hits_get",
         "parameters": [
           {

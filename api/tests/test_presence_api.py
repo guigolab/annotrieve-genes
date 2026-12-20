@@ -28,13 +28,13 @@ def build_presence(path: Path) -> None:
     conn.executescript(_OUT_SCHEMA)
     conn.executemany(
         "INSERT INTO annotation (ord, annotation_id, taxid, organism_name, assembly_accession, "
-        "assembly_name, source, release_date, gff_path) VALUES (?,?,?,?,?,?,?,?,?)",
+        "assembly_name, source, release_date, gff_path, is_reference) VALUES (?,?,?,?,?,?,?,?,?,?)",
         [(1, "ann-human", 9606, "Homo sapiens", "GCF_1", "GRCh38", 3, "2024-01-02",
-          "/data/annotrieve/files/9606/GCF_1/RefSeq_a.gff.gz"),
+          "/data/annotrieve/files/9606/GCF_1/RefSeq_a.gff.gz", 1),
          (2, "ann-mouse", 10090, "Mus musculus", "GCF_2", "GRCm39", 3, "2024-02-02",
-          "/data/annotrieve/files/10090/GCF_2/RefSeq_b.gff.gz"),
+          "/data/annotrieve/files/10090/GCF_2/RefSeq_b.gff.gz", 0),
          (3, "ann-fish", 7955, "Danio rerio", "GCF_3", "GRCz11", 1, "2023-03-03",
-          "/data/annotrieve/files/7955/GCF_3/Ensembl_c.gff.gz")])
+          "/data/annotrieve/files/7955/GCF_3/Ensembl_c.gff.gz", 0)])
     conn.executemany("INSERT INTO named VALUES (?)", [(1,), (3,)])
     conn.executemany("INSERT INTO lineage VALUES (?,?)",
                      [(9606, 1), (40674, 1), (10090, 2), (40674, 2), (7955, 3)])
@@ -79,7 +79,8 @@ def test_suggest_is_the_default(presence_client) -> None:
     client, _ = presence_client
     body = client.get("/hits", params={"names": "TP53,brca1"}).json()
     assert body["alias"] == "suggest" and body["data_version"] == "abc123"
-    assert body["fields"][-3:] == ["alias_only", "organism_name", "assembly_accession"]
+    assert body["fields"][-4:] == ["alias_only", "organism_name", "assembly_accession",
+                                   "is_reference_genome"]
     t0, t1 = body["terms"]
     assert (t0["n_hits"], t0["n_alias_extra"], t0["namespaces"]) == (2, 1, ["symbol", "alias"])
     assert (t1["n_hits"], t1["n_alias_extra"]) == (1, 0)
@@ -89,6 +90,7 @@ def test_suggest_is_the_default(presence_client) -> None:
     assert rows["ann-mouse"][3] == [0]
     assert rows["ann-fish"][3] == [] and rows["ann-fish"][6] == [0]     # alias only
     assert rows["ann-fish"][7] == "Danio rerio"
+    assert [rows[a][9] for a in ("ann-human", "ann-mouse", "ann-fish")] == [True, False, False]
 
 
 def test_alias_off_and_include(presence_client) -> None:
@@ -210,11 +212,12 @@ def test_tsv_format(presence_client) -> None:
     assert lines[0].startswith("#format=tsv data_version=abc123")
     assert "min_matched=1" in lines[1] and "names=TP53,brca1" in lines[1]
     header = lines[2].split("\t")
-    assert header[:3] == ["annotation_id", "organism_name", "taxid"] and header[-1] == "download_url"
+    assert header[:3] == ["annotation_id", "organism_name", "taxid"] and header[-2:] == ["download_url", "is_reference_genome"]
     human = dict(zip(header, lines[3].split("\t")))
     assert human["annotation_id"] == "ann-human" and human["matched_terms"] == "TP53,brca1"
     mouse = dict(zip(header, lines[4].split("\t")))
     assert mouse["missing_terms"] == "brca1" and mouse["n_matched"] == "1"
+    assert (human["is_reference_genome"], mouse["is_reference_genome"]) == ("true", "false")
     assert lines[-1] == "#end rows=2 complete=true"
     assert client.get("/hits", params={"names": "tp53", "format": "xml"}).status_code == 422
     post = client.post("/hits", json={"names": ["tp53"], "format": "tsv"})
@@ -494,3 +497,41 @@ def test_bitsets_from_ordinals_and_varint_postings_match_the_plain_build():
         assert to_bitset(encode_postings(ords, top)) == plain(ords)
         assert ords_to_bitset(reversed(ords)) == plain(ords)      # any order
     assert ords_to_bitset([]) == 0 and ords_to_bitset([0]) == 1 and ords_to_bitset([7, 8]) == 384
+
+
+def test_records_carry_is_reference_genome(presence_client) -> None:
+    client, _ = presence_client
+    body = client.get("/hits", params={"names": "tp53", "shape": "records"}).json()
+    got = {r["annotation_id"]: r["is_reference_genome"] for r in body["results"]}
+    assert got == {"ann-human": True, "ann-mouse": False, "ann-fish": False}
+
+
+def test_an_index_built_before_the_field_answers_null(tmp_path) -> None:
+    """The API may be deployed before the index is rebuilt: the column is then missing."""
+    import json
+
+    import settings as settings_mod
+    from helpers import presence as presence_mod
+    from services.presence_hits import list_name_hits_presence, render_hits_json
+
+    root = tmp_path / "serve"
+    (root / "v1").mkdir(parents=True)
+    build_presence(root / "v1" / "presence.sqlite")
+    conn = sqlite3.connect(root / "v1" / "presence.sqlite")
+    conn.execute("ALTER TABLE annotation DROP COLUMN is_reference")
+    conn.commit()
+    conn.close()
+    (root / "current").symlink_to("v1")
+    old = settings_mod.settings.PRESENCE_DIR
+    settings_mod.settings.PRESENCE_DIR = str(root)
+    presence_mod.close_presence()
+    try:
+        reader = presence_mod.presence_reader()
+        body = json.loads(render_hits_json(reader, "tp53"))
+        assert body["fields"][-1] == "is_reference_genome"
+        assert {r[9] for r in body["rows"]} == {None}
+        records = list_name_hits_presence(reader, "tp53", shape="records")["results"]
+        assert {r["is_reference_genome"] for r in records} == {None}
+    finally:
+        presence_mod.close_presence()
+        settings_mod.settings.PRESENCE_DIR = old

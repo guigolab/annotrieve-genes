@@ -275,3 +275,41 @@ def test_a_response_whose_end_cannot_be_checked_is_refused():
     url = _raw_server(b"HTTP/1.0 200 OK\r\n\r\n" + half)          # ends when the socket closes
     with pytest.raises(CatalogueError, match="neither chunked nor sized"):
         list(fetch_report_lines(url, timeout=5))
+
+
+def _with_category(line: str, cat: str) -> str:
+    return line + "\t" + cat
+
+
+def test_the_reference_genome_category_follows_the_report(tmp_path):
+    conn = manifest_with(tmp_path, "a1", "a2")
+    head = HEADER + "\tassembly_refseq_category"
+    load_catalogue(conn, [head, _with_category(row("a1"), "reference genome"),
+                          _with_category(row("a2"), "")])
+    cats = dict(conn.execute("SELECT annotation_id, refseq_category FROM annotation"))
+    assert cats == {"a1": "reference genome", "a2": None}
+    # the assembly stops being a reference: the report wins, the old value is not kept
+    load_catalogue(conn, [head, _with_category(row("a1"), ""), _with_category(row("a2"), "")])
+    assert {c for (c,) in conn.execute("SELECT refseq_category FROM annotation")} == {None}
+    # a report without the column (an older Annotrieve) still loads
+    st = load_catalogue(conn, [HEADER, row("a1"), row("a2")])
+    assert st.rows == 2
+
+
+def test_an_old_manifest_gets_the_report_columns_too(tmp_path):
+    """The live manifest has 11-column catalogue tables: the sync must not crash on the new column."""
+    path = tmp_path / "old.sqlite"
+    conn = open_manifest(path)
+    for table in ("catalogue", "catalogue_prev"):
+        conn.execute(f"ALTER TABLE {table} DROP COLUMN assembly_refseq_category")
+    conn.execute("ALTER TABLE annotation DROP COLUMN refseq_category")
+    conn.commit()
+    conn.close()
+    conn = open_manifest(path)
+    for table in ("catalogue", "catalogue_prev"):
+        assert "assembly_refseq_category" in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    load_catalogue(conn, [HEADER + "\tassembly_refseq_category",
+                          _with_category(row("a1"), "reference genome")])
+    load_catalogue(conn, [HEADER + "\tassembly_refseq_category",
+                          _with_category(row("a1"), "reference genome")])    # second run copies catalogue_prev
+    assert conn.execute("SELECT COUNT(*) FROM catalogue").fetchone()[0] == 1

@@ -32,7 +32,7 @@ Paged list endpoints use `limit`, `offset`, and exact `total`:
 - Default `limit` is **100**; maximum is **200**.
 - Maximum `offset` is **10_000**.
 
-`/hits` returns the full hit set (compact `fields` + `rows`; no offset paging).
+`/hits` returns the full hit set (compact `fields` + `rows`; no offset paging). The last field of each row, `is_reference_genome`, is `true` when the annotation's assembly is NCBI's reference genome of its species (`refseq_category` = "reference genome" in Annotrieve), `false` when not, and `null` when the published index was built before the field existed (read a missing value as "not reference"). `shape=records` has the same key and the TSV the same last column.
 
 Failed responses: `{"detail": {"code": "...", "message": "..."}}`. Validation failures are **422** with `code=validation_error`. An unexpected server error is **500** `internal_error` (the cause is in the server log, not in the answer); a failed read of the index on the network drive is **503** `index_unavailable` with `Retry-After`.
 

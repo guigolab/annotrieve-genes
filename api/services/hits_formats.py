@@ -7,7 +7,7 @@ from collections.abc import Iterable, Iterator
 TSV_COLUMNS = [
     "annotation_id", "organism_name", "taxid", "assembly_accession", "assembly_name", "source",
     "release_date", "n_matched", "n_terms", "matched_terms", "alias_only_terms", "missing_terms",
-    "download_url",
+    "download_url", "is_reference_genome",
 ]
 
 
@@ -17,6 +17,8 @@ _ROWS_PER_CHUNK = 500
 def _cell(v) -> str:
     if v is None:
         return ""
+    if isinstance(v, bool):
+        return "true" if v else "false"
     return str(v).replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
 
