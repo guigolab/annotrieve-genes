@@ -641,8 +641,22 @@ class NcbiEutilsClient:
                     status=422,
                 )
 
+            if response.status_code == 400 and _is_transient_400(response.text):
+                # NCBI sometimes answers a plain 400 "Empty Response ... Timeout" for a request
+                # that works a second later; treat it like a 5xx.
+                if attempt + 1 >= attempts:
+                    raise NcbiError(
+                        "ncbi_error",
+                        f"NCBI efetch timed out on its side for {accession}",
+                        status=502,
+                        accession=accession,
+                        http_status=400,
+                    )
+                time.sleep((2**attempt) * 0.5 + random.uniform(0, 0.1))
+                continue
+
             if response.status_code != 200:
-                # 4xx other than 429: do not retry.
+                # Other 4xx (and other 400s): do not retry.
                 body_preview = self._scrub(response.text or "")[:200]
                 raise NcbiError(
                     "ncbi_error",
@@ -682,6 +696,11 @@ class NcbiEutilsClient:
             status=502,
             accession=accession,
         ) from last_exc
+
+
+def _is_transient_400(body: str | None) -> bool:
+    low = (body or "").lower()
+    return "empty response" in low or "timeout" in low
 
 
 _SHARE_LOCK = threading.Lock()

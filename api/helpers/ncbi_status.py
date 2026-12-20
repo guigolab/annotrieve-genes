@@ -81,6 +81,19 @@ def _after_probe(old: dict | None, reason: str | None, now: float) -> dict:
     return {"status": status, "reason": reason, "checked_at": now, "since": since, "fails": fails}
 
 
+def _fresh(state: dict, now: float, ttl: float) -> bool:
+    """Checked less than ``ttl`` ago. A time in the future (the clock stepped back) is not fresh."""
+    return 0 <= now - float(state.get("checked_at") or 0) < ttl
+
+
+def _log_change(old: dict | None, new: dict) -> None:
+    """One line each time the status or its reason changes, so an outage can be explained later."""
+    if (old or {}).get("status") == new["status"] and (old or {}).get("reason") == new["reason"]:
+        return
+    logger.warning("NCBI status %s -> %s (reason: %s, failed probes in a row: %s)",
+                   (old or {}).get("status", "unknown"), new["status"], new["reason"], new.get("fails", 0))
+
+
 def current(probe: Callable[[], str | None]) -> dict:
     """The status now, probing first when the stored one is older than the TTL.
     ``probe()`` returns None when NCBI answered, else a short reason."""
@@ -90,7 +103,7 @@ def current(probe: Callable[[], str | None]) -> dict:
     path = _path()
     state = _read(path)
     now = time.time()
-    if state and now - float(state.get("checked_at") or 0) < ttl:
+    if state and _fresh(state, now, ttl):
         return public(state)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -100,14 +113,15 @@ def current(probe: Callable[[], str | None]) -> dict:
             except OSError:
                 return public(state)                      # another process is probing
             state = _read(path)                           # it may have refreshed it just now
-            if state and time.time() - float(state.get("checked_at") or 0) < ttl:
+            if state and _fresh(state, time.time(), ttl):
                 return public(state)
             try:
                 reason = probe()
             except Exception:                             # a bug in the probe must not break the routes that read the status
                 logger.exception("NCBI status probe failed")
                 reason = "connection"
-            state = _after_probe(state, reason, time.time())
+            old, state = state, _after_probe(state, reason, time.time())
+            _log_change(old, state)
             _write(path, state)
     except OSError:
         return public(state)                              # a file that cannot be written: no status
@@ -148,7 +162,9 @@ def note_window(accession: str, reason: str | None) -> None:
         if state.get("status") in ("degraded", "down"):
             return
         now = time.time()
-        _write(path, {"status": "degraded", "reason": reason, "checked_at": 0, "since": now,
-                      "fails": int(state.get("fails") or 0)})
+        marked = {"status": "degraded", "reason": reason, "checked_at": 0, "since": now,
+                  "fails": int(state.get("fails") or 0)}
+        _log_change(state, marked)
+        _write(path, marked)
     except OSError:
         pass

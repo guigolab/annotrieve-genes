@@ -8,7 +8,7 @@ import pytest
 
 import settings as settings_mod
 from helpers import ncbi_status
-from helpers.ncbi_eutils import NcbiError, NcbiEutilsClient, reset_ncbi_client
+from helpers.ncbi_eutils import NcbiError, NcbiEutilsClient, close_ncbi_client, reset_ncbi_client
 from tests.test_sequences_api import TP53, limits, seq_client  # noqa: F401
 
 
@@ -29,7 +29,8 @@ def on(tmp_path, monkeypatch):
         return httpx.Response(code, text=">NC_000017.11\nA\n" if code == 200 else "no")
 
     reset_ncbi_client(NcbiEutilsClient(rate_per_sec=1000, cache_mb=0, transport=httpx.MockTransport(handler)))
-    return answer
+    yield answer
+    close_ncbi_client()
 
 
 def test_the_probe_names_why_ncbi_did_not_answer(on):
@@ -210,3 +211,30 @@ def test_a_down_ncbi_is_refused_before_any_counting_work(seq_client, limits, on,
     monkeypatch.setattr(dls, "_count", boom)
     r = client.post("/downloads", json=dict(TP53, action="protein"))
     assert r.status_code == 503 and r.json()["detail"]["code"] == "ncbi_unavailable"
+
+
+def test_a_status_stamped_in_the_future_is_probed_again(on, monkeypatch):
+    """The clock stepped back: a stored time that lies ahead must not keep the old answer forever."""
+    from helpers.ncbi_eutils import get_ncbi_client
+    path = ncbi_status._path()
+    ncbi_status._write(path, {"status": "down", "reason": "timeout", "checked_at": time.time() + 3600,
+                              "since": time.time(), "fails": 2})
+    assert ncbi_status.current(get_ncbi_client().probe)["status"] == "ok"
+    assert on["calls"] == 1
+
+
+def test_a_change_of_status_is_logged_with_its_reason(on, caplog):
+    from helpers.ncbi_eutils import get_ncbi_client
+    probe = get_ncbi_client().probe
+    path = ncbi_status._path()
+    on["now"] = "timeout"
+    with caplog.at_level("WARNING", logger="helpers.ncbi_status"):
+        ncbi_status.current(probe)
+    assert any("unknown -> degraded" in r.message and "timeout" in r.message for r in caplog.records)
+    caplog.clear()
+    ncbi_status._write(path, {**ncbi_status._read(path), "checked_at": time.time() - 40})
+    with caplog.at_level("WARNING", logger="helpers.ncbi_status"):
+        ncbi_status.current(probe)            # same bad answer again: still degraded->down, a change
+        ncbi_status._write(path, {**ncbi_status._read(path), "checked_at": time.time() - 40})
+        ncbi_status.current(probe)            # down stays down: no new line
+    assert [r.message.split(" (")[0] for r in caplog.records] == ["NCBI status degraded -> down"]

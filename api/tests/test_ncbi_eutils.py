@@ -199,6 +199,51 @@ def test_429_retries_then_rate_limited():
     client.close()
 
 
+def test_a_transient_400_timeout_is_retried_and_then_succeeds(monkeypatch):
+    monkeypatch.setattr("helpers.ncbi_eutils.time.sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(400, text="Empty Response ... Timeout")
+        return httpx.Response(200, text=">x\nACGT\n")
+
+    client = NcbiEutilsClient(rate_per_sec=1000, cache_mb=0, transport=httpx.MockTransport(handler))
+    assert client.fetch_window(GenomicWindow("NC_000001.11", 1, 4)).sequence == "ACGT"
+    assert calls["n"] == 2
+    client.close()
+
+
+def test_a_400_that_keeps_timing_out_gives_up_after_three_tries(monkeypatch):
+    monkeypatch.setattr("helpers.ncbi_eutils.time.sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(400, text="Empty Response ... Timeout")
+
+    client = NcbiEutilsClient(rate_per_sec=1000, cache_mb=0, transport=httpx.MockTransport(handler))
+    with pytest.raises(NcbiError) as exc:
+        client.fetch_window(GenomicWindow("NC_000001.11", 1, 4))
+    assert exc.value.code == "ncbi_error" and calls["n"] == 3
+    client.close()
+
+
+def test_any_other_400_is_not_retried():
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(400, text="bad id")
+
+    client = NcbiEutilsClient(rate_per_sec=1000, cache_mb=0, transport=httpx.MockTransport(handler))
+    with pytest.raises(NcbiError):
+        client.fetch_window(GenomicWindow("NC_000001.11", 1, 4))
+    assert calls["n"] == 1
+    client.close()
+
+
 # ---- one NCBI budget for all processes -------------------------------------------------------
 
 def _worker(path: str, n: int, rate: float, q) -> None:
