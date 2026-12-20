@@ -265,8 +265,8 @@ Ask for up to **1,000** CDS, transcript or protein sequences. The work runs in *
 | `ids` | your own IDs, grouped by annotation: `{annotation_id: [id, ...]}`, so an annotation ID is written once however many IDs it has (at most 5,000 IDs in all). An ID is the GFF gene `ID` as it is in the file (`gene-TP53`), a locus tag, or a gene, transcript or protein accession (`geneid`, `ensembl`, `refseq_transcript`, `protein_id`, ...); IDs with the RefSeq/Ensembl feature prefix (`rna-NM_1`, `transcript:ENST1`) work too. They are looked up in each annotation's gene shard, so **the gene needs no name** and need not be in the loci index. A transcript accession also picks that transcript (like a pinned `transcript_id`); other IDs use the `transcript` rule. An ID that names no gene gives `id_not_found`, one that names several genes of the annotation `id_ambiguous` (use its `locus_ref` instead), an annotation not in the index `annotation_not_found`, one without a gene shard `gene_shard_unavailable` (503); each is a row in the report and, with `on_error=fail` (the default), ends the request. Gene symbols and aliases are not IDs: use `query` for them |
 | `action` | `cds`, `transcript`, `protein` or `genomic` (required). `genomic` is the whole gene, from its start to its end as in `/loci`, introns included, one record per gene, in the gene's strand (a minus-strand gene is fetched from NCBI as its reverse complement, `efetch strand=2`, and no `gffread` run is involved); it has no transcript choice (`transcript` is ignored, and the report says `transcript_rule: gene`). `buffer_bp` (flank) works with `transcript` and `genomic`; `include_exon_coords` does not apply to `genomic` |
 | `transcript` | for `cds`, `transcript` and `protein` (ignored for `genomic`): preset (`longest` default, `longest_spliced`, `longest_cds`, `shortest_cds`, `most_exons`, `fewest_exons`, `all`) or a rule `{"rank_by": ["coding:desc", "cds_len:desc"], "require": ["coding", "tag:basic", "biotype:protein_coding"], "keep": 1}`. Rank keys: `coding`, `cds_len`, `spliced_len`, `span`, `n_exons`, `utr_len`, each `:asc` or `:desc`. Ties go to the lowest transcript id, so a request is reproducible. |
-| `buffer_bp` | extra flank, only with `action=transcript` |
-| `include_exon_coords` | bool |
+| `buffer_bp` | extra flank on each side, 0 to 10,000, only with `action=transcript` or `genomic` (for `genomic` the whole gene plus the flank, cut where the sequence ends) |
+| `include_exon_coords` | bool: exon coordinates in the FASTA header of `cds`, `transcript` and `protein` records (no effect for `genomic`) |
 | `on_error` | `skip` (default for `query`) or `fail` (default for `loci` and `ids`); skipped genes are listed in the report |
 | `max_genes` | cap for a `query`; over the cap the request is refused, never silently cut |
 
@@ -274,7 +274,7 @@ Ask for up to **1,000** CDS, transcript or protein sequences. The work runs in *
 
 | Step | Request | Answer |
 | --- | --- | --- |
-| Check the size first | `POST /downloads?dry_run=true` | `200`: gene count, base-pair bound, limits. Nothing is queued and no quota is used. |
+| Check the size first | `POST /downloads?dry_run=true` | `200`: gene count, base-pair bound, limits. Nothing is queued and no quota is used. `note` says when the sequences were not counted (more than 1,000 genes and one gene can give several sequences). |
 | Ask | `POST /downloads` | `202` with `Location` and the status. An equal request returns the download that exists (`200` when finished) and costs no quota. |
 | Follow | `GET /downloads/{id}` | `state` (`queued`, `running`, `done`, `failed`), `queue_position`, `progress`, `links`; `Retry-After` while waiting |
 | Fetch | `GET /downloads/{id}/fasta` | gzip-compressed FASTA (`application/gzip`); `409 download_not_ready` before `done` |

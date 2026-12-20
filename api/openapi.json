@@ -199,6 +199,7 @@
           },
           "buffer_bp": {
             "default": 0,
+            "description": "bases of flank on each side, 0 to 10,000; only for transcript and genomic. For genomic it is the whole gene plus this flank, cut where the sequence ends; the header shows `buffer=N`",
             "title": "Buffer Bp",
             "type": "integer"
           },
@@ -217,11 +218,12 @@
                 "type": "null"
               }
             ],
-            "description": "your own IDs, grouped by annotation: {annotation_id: [id, ...]}. An ID is a GFF gene ID, a locus tag, or a gene, transcript or protein accession of that annotation; it is looked up in the annotation's gene shard, so the gene need not have a name. A transcript accession also picks that transcript. An ID that names no gene (`id_not_found`) or several (`id_ambiguous`) is reported per ID, and fails the request unless `on_error` is `skip`. At most 5000 IDs.",
+            "description": "your own IDs, grouped by annotation: {annotation_id: [id, ...]}. An ID is a GFF gene ID, a locus tag, or a gene, transcript or protein accession of that annotation; it is looked up in the annotation's gene shard, so the gene need not have a name. A transcript accession also picks that transcript (ignored for genomic, which writes the whole gene). An ID that names no gene (`id_not_found`) or several (`id_ambiguous`) is reported per ID, and fails the request unless `on_error` is `skip`. At most 5000 IDs.",
             "title": "Ids"
           },
           "include_exon_coords": {
             "default": false,
+            "description": "write the exon coordinates in the FASTA header of cds, transcript and protein records (`gffread -W`); no effect for genomic",
             "title": "Include Exon Coords",
             "type": "boolean"
           },
@@ -235,7 +237,7 @@
                 "type": "null"
               }
             ],
-            "description": "legacy: {annotation_id, local_id, transcript_id} objects",
+            "description": "legacy: {annotation_id, local_id, transcript_id} objects (a transcript_id is ignored for genomic)",
             "title": "Items"
           },
           "loci": {
@@ -248,7 +250,7 @@
                 "type": "null"
               }
             ],
-            "description": "'annotation_id:local_id' strings or {locus_ref, transcript_id} objects",
+            "description": "'annotation_id:local_id' strings or {locus_ref, transcript_id} objects (a transcript_id is ignored for genomic)",
             "title": "Loci"
           },
           "max_genes": {
@@ -260,6 +262,7 @@
                 "type": "null"
               }
             ],
+            "description": "most genes the request may select, at most the service limit (the default). Over it the request is refused (`too_many_genes`), never cut",
             "title": "Max Genes"
           },
           "on_error": {
@@ -1622,7 +1625,7 @@
     },
     "/downloads": {
       "post": {
-        "description": "Queues a FASTA download of CDS, transcript, protein or genomic sequences for the genes of a\nquery or an explicit list. `genomic` is the whole gene (start to end, introns included), one\nrecord per gene, with the flank `buffer_bp`; the other actions write the transcripts chosen by\n`transcript`.\n\nA few downloads run at once and share the service's NCBI request budget; with your own key\n(header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The\nanswer is `202` with the status; poll `GET /downloads/{download_id}` and fetch\n`GET /downloads/{download_id}/fasta` when `state` is `done`. An equal request returns the\ndownload that exists. While NCBI is down (see `GET /ncbi/status`) a new download is refused with\n`503` `ncbi_unavailable`. With `dry_run=true` it only counts and estimates.",
+        "description": "Queues a FASTA download of CDS, transcript, protein or genomic sequences for the genes of a\nquery or an explicit list. `genomic` is the whole gene (start to end, introns included), one\nrecord per gene, on the gene's strand (a minus-strand gene is written as its reverse complement)\nand with the flank `buffer_bp`; the other actions write the transcripts chosen by `transcript`.\n\nA few downloads run at once and share the service's NCBI request budget; with your own key\n(header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The\nanswer is `202` with the status; poll `GET /downloads/{download_id}` and fetch\n`GET /downloads/{download_id}/fasta` when `state` is `done`. An equal request returns the\ndownload that exists. While NCBI is down (see `GET /ncbi/status`) a new download is refused with\n`503` `ncbi_unavailable`. With `dry_run=true` it only counts and estimates; `note` says when the\nsequences were not counted (a large request where one gene can give several sequences).",
         "operationId": "create_download_downloads_post",
         "parameters": [
           {
@@ -1894,7 +1897,7 @@
     },
     "/downloads/{download_id}/report": {
       "get": {
-        "description": "Returns a tab-separated table with one row per gene and what happened to it: `ok` (with the\ntranscript used) or `skipped` (with the reason). It starts with `#` lines that describe the\nrequest. It answers `409` while the download is not `done`, like `GET /downloads/{download_id}/fasta`.",
+        "description": "Returns a tab-separated table with one row per gene and what happened to it: `ok` (with the\ntranscript used, or the gene for `genomic`) or `skipped` (with the reason). It starts with `#` lines that describe the\nrequest. It answers `409` while the download is not `done`, like `GET /downloads/{download_id}/fasta`.",
         "operationId": "get_download_report_downloads__download_id__report_get",
         "parameters": [
           {
@@ -1991,7 +1994,7 @@
     },
     "/genes/{locus_ref}/transcripts": {
       "get": {
-        "description": "Returns every transcript of one gene with its metrics, and which one the `transcript`\npreset would select.",
+        "description": "Returns every transcript of one gene with its metrics, and which one the `transcript`\npreset would select. For `genomic` it gives one entry, the whole gene (its gene ID as\n`transcript_id`; the coding and UTR numbers do not apply).",
         "operationId": "get_gene_transcripts_genes__locus_ref__transcripts_get",
         "parameters": [
           {
@@ -2799,7 +2802,7 @@
     },
     "/transcripts": {
       "post": {
-        "description": "Returns the candidate transcripts of every gene of the request, with the metrics behind the\nchoice and the ones the rule selects. It takes the same body as `POST /downloads`.\n\nIt reads the GFF slices (no network, nothing stored). A client can change the selection and post\nthe resulting `loci` to `POST /downloads`.",
+        "description": "Returns the candidate transcripts of every gene of the request, with the metrics behind the\nchoice and the ones the rule selects. It takes the same body as `POST /downloads`. For `genomic`\neach gene has one entry, the whole gene.\n\nIt reads the GFF slices (no network, nothing stored). A client can change the selection and post\nthe resulting `loci` to `POST /downloads`.",
         "operationId": "list_transcripts_transcripts_post",
         "requestBody": {
           "content": {

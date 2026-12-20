@@ -145,25 +145,35 @@ class DownloadBody(BaseModel):
         None, description="names, include_taxids, exclude_taxids, alias, annotation_ids, "
                           "case_sensitive (same meaning as /loci)")
     loci: list[Any] | None = Field(
-        None, description="'annotation_id:local_id' strings or {locus_ref, transcript_id} objects")
+        None, description="'annotation_id:local_id' strings or {locus_ref, transcript_id} objects "
+                          "(a transcript_id is ignored for genomic)")
     items: list[Any] | None = Field(
-        None, description="legacy: {annotation_id, local_id, transcript_id} objects")
+        None, description="legacy: {annotation_id, local_id, transcript_id} objects "
+                          "(a transcript_id is ignored for genomic)")
     ids: dict[str, list[str]] | None = Field(
         None, description=(
             "your own IDs, grouped by annotation: {annotation_id: [id, ...]}. An ID is a GFF gene "
             "ID, a locus tag, or a gene, transcript or protein accession of that annotation; it is "
             "looked up in the annotation's gene shard, so the gene need not have a name. A "
-            "transcript accession also picks that transcript. An ID that names no gene "
+            "transcript accession also picks that transcript (ignored for genomic, which writes the "
+            "whole gene). An ID that names no gene "
             "(`id_not_found`) or several (`id_ambiguous`) is reported per ID, and fails the "
             "request unless `on_error` is `skip`. At most 5000 IDs."))
     transcript: str | dict[str, Any] | None = Field(
         None, description="which transcripts of a gene to write, for cds, transcript and protein "
                           "(ignored for genomic): preset (longest, longest_spliced, longest_cds, "
                           "shortest_cds, most_exons, fewest_exons, all) or {rank_by, require, keep}")
-    buffer_bp: int = 0
-    include_exon_coords: bool = False
+    buffer_bp: int = Field(
+        0, description="bases of flank on each side, 0 to 10,000; only for transcript and genomic. "
+                       "For genomic it is the whole gene plus this flank, cut where the sequence ends; "
+                       "the header shows `buffer=N`")
+    include_exon_coords: bool = Field(
+        False, description="write the exon coordinates in the FASTA header of cds, transcript and "
+                           "protein records (`gffread -W`); no effect for genomic")
     on_error: str | None = Field(None, description="skip (default for query) | fail (default for loci)")
-    max_genes: int | None = None
+    max_genes: int | None = Field(
+        None, description="most genes the request may select, at most the service limit (the default). "
+                          "Over it the request is refused (`too_many_genes`), never cut")
 
 
 def _http(exc: SeqError) -> HTTPException:
@@ -392,15 +402,16 @@ def create_download(body: DownloadBody, request: Request,
                                     "Held in memory until the download ends.")):
     """Queues a FASTA download of CDS, transcript, protein or genomic sequences for the genes of a
     query or an explicit list. `genomic` is the whole gene (start to end, introns included), one
-    record per gene, with the flank `buffer_bp`; the other actions write the transcripts chosen by
-    `transcript`.
+    record per gene, on the gene's strand (a minus-strand gene is written as its reverse complement)
+    and with the flank `buffer_bp`; the other actions write the transcripts chosen by `transcript`.
 
     A few downloads run at once and share the service's NCBI request budget; with your own key
     (header `X-NCBI-API-Key`) a download uses a second group of places and your key's budget. The
     answer is `202` with the status; poll `GET /downloads/{download_id}` and fetch
     `GET /downloads/{download_id}/fasta` when `state` is `done`. An equal request returns the
     download that exists. While NCBI is down (see `GET /ncbi/status`) a new download is refused with
-    `503` `ncbi_unavailable`. With `dry_run=true` it only counts and estimates.
+    `503` `ncbi_unavailable`. With `dry_run=true` it only counts and estimates; `note` says when the
+    sequences were not counted (a large request where one gene can give several sequences).
     """
     req = _parse(body, default_action="cds" if dry_run else None)
     key = None if dry_run else _own_key(ncbi_api_key)
@@ -544,7 +555,8 @@ def _plan_genes(src: Source, resolver, genes: list, loci_out: list) -> None:
              responses={413: _ERR, 422: _ERR, 503: _ERR})
 def list_transcripts(body: DownloadBody):
     """Returns the candidate transcripts of every gene of the request, with the metrics behind the
-    choice and the ones the rule selects. It takes the same body as `POST /downloads`.
+    choice and the ones the rule selects. It takes the same body as `POST /downloads`. For `genomic`
+    each gene has one entry, the whole gene.
 
     It reads the GFF slices (no network, nothing stored). A client can change the selection and post
     the resulting `loci` to `POST /downloads`.
@@ -567,7 +579,8 @@ def get_gene_transcripts(
     transcript: str | None = Query(None, description="selection preset (default `longest`)"),
 ):
     """Returns every transcript of one gene with its metrics, and which one the `transcript`
-    preset would select."""
+    preset would select. For `genomic` it gives one entry, the whole gene (its gene ID as
+    `transcript_id`; the coding and UTR numbers do not apply)."""
     data: dict[str, Any] = {"action": action, "loci": [locus_ref]}
     if transcript:
         data["transcript"] = transcript
@@ -670,7 +683,7 @@ def get_download_fasta(download_id: str = _download_id()):
                 "schema": {"type": "string"}}}}, 404: _ERR, 409: _ERR})
 def get_download_report(download_id: str = _download_id()):
     """Returns a tab-separated table with one row per gene and what happened to it: `ok` (with the
-    transcript used) or `skipped` (with the reason). It starts with `#` lines that describe the
+    transcript used, or the gene for `genomic`) or `skipped` (with the reason). It starts with `#` lines that describe the
     request. It answers `409` while the download is not `done`, like `GET /downloads/{download_id}/fasta`."""
     _ready(download_id)
     manifest = result_dir(download_id) / "manifest.tsv"
