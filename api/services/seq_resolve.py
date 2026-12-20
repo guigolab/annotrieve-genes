@@ -179,24 +179,17 @@ class GeneResolver:
 
     def _whole_gene(self, res: Resolved, gene: Gene) -> None:
         """``genomic`` is the whole gene, start to end as in /loci, one record per gene: no GFF is read
-        and no transcript is chosen. The gene becomes one synthetic transcript with a single exon, so
-        the strand, the flank and the cut are done as for any other record."""
+        and no transcript is chosen. The gene becomes one synthetic transcript, so the window and the
+        flank are set as for any other record (the sequence itself comes straight from NCBI)."""
         tid = gene.gene_id or gene.locus_ref
         res.rule = "gene"
         res.n_candidates = 1
         cand = Candidate(transcript_id=tid, synthetic=True, spliced_len=gene.end - gene.start + 1,
                          cds_len=0, n_exons=1, span=gene.end - gene.start + 1, biotype="", tags=())
         res.candidates, res.chosen = [cand], [cand]
-        safe = tid.replace(";", "_")
-        span = (str(gene.start), str(gene.end), ".", gene.strand, ".")
-
-        def line(kind: str, attrs: str) -> str:
-            return "\t".join((gene.seqid, "annotrieve", kind, *span, attrs))
-
         res.models[tid] = TranscriptModel(
             transcript_id=tid, seqid=gene.seqid, start=gene.start, end=gene.end, strand=gene.strand,
-            synthetic=True, has_cds=False, has_structure=True,
-            lines=[line("mRNA", f"ID={safe}"), line("exon", f"Parent={safe}")])
+            synthetic=True, has_cds=False, has_structure=True)
 
     def _window(self, res: Resolved, gene: Gene, files: AnnotationFiles) -> Resolved:
         """Check the chosen transcripts and set the NCBI window that covers them (and the flank)."""

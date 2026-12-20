@@ -153,6 +153,15 @@ def _entries(raw: Any, field: str) -> tuple[LociEntry, ...]:
     return tuple(out)
 
 
+def _loci(raw: Any, field: str, action: SequenceAction) -> tuple[LociEntry, ...]:
+    """The entries of ``loci``/``items``. ``genomic`` is the whole gene, so a transcript named in an
+    entry is dropped (and entries that differ only in it are one)."""
+    entries = _entries(raw, field)
+    if action is SequenceAction.genomic:
+        return tuple(dict.fromkeys(LociEntry(e.annotation_id, e.local_id) for e in entries))
+    return entries
+
+
 def _ids(raw: Any) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """``{annotation_id: [id, ...]}`` -> sorted ``((annotation_id, (id, ...)), ...)``, ids de-duplicated."""
     if not isinstance(raw, dict) or not raw:
@@ -311,6 +320,6 @@ def parse_request(body: dict) -> SeqRequest:
         on_error=on_error,
         max_genes=max_genes,
         query=_query(body["query"]) if source == "query" else None,
-        loci=_entries(body[source], source) if source in ("loci", "items") else None,
+        loci=_loci(body[source], source, action) if source in ("loci", "items") else None,
         ids=_ids(body["ids"]) if source == "ids" else None,
     )

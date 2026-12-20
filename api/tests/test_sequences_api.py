@@ -1641,3 +1641,13 @@ def test_a_dry_run_says_when_the_sequences_were_not_counted(seq_client, monkeypa
     assert one["note"] is None
     monkeypatch.setattr(settings_mod.settings, "SEQUENCES_PRECOUNT_MAX_GENES", 1000)
     assert estimate(client, {**TP53, "transcript": "all"}).json()["note"] is None      # counted
+
+
+def test_genomic_loci_ignore_the_transcript_they_name(seq_client):
+    client, _ = seq_client
+    locus = client.post("/transcripts", json=TP53).json()["genes"][0]["annotation_id"] + ":1"
+    pinned = {"locus_ref": locus, "transcript_id": "tx1b"}
+    assert dl(client, {"action": "genomic", "loci": [locus]}).id == \
+        dl(client, {"action": "genomic", "loci": [pinned]}).id        # the same whole gene, the same download
+    assert dl(client, {"action": "cds", "loci": [locus]}).id != \
+        dl(client, {"action": "cds", "loci": [pinned]}).id            # cds keeps the pin
